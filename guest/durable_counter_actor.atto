@@ -12,6 +12,6 @@ define durable actor Counter as
         if self.count > 1000000000 - mail.value do
             return;
         fi
-        self.count = self.count + mail.value;
+        set self.count <- self.count + mail.value;
     }
 end
