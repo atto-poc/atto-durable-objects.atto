@@ -28,14 +28,14 @@ define durable actor Counter as
         if (self.count > 1000000000 - delta) {
             return;
         } fi
-        self.count = self.count + delta;
-        self.last_snapshot_epoch = self.epoch;
+        set self.count <- self.count + delta;
+        set self.last_snapshot_epoch <- self.epoch;
     }
 
     receive(ActorMail<int> mail) -> void {
         // Reincarnation: a new epoch invalidates every in-flight mail from
         // the previous incarnation; state survives via the broker snapshot.
-        self.epoch = mail.value;
-        self.last_snapshot_epoch = -1;
+        set self.epoch <- mail.value;
+        set self.last_snapshot_epoch <- -1;
     }
 end

@@ -34,9 +34,9 @@ define durable actor TenantQueue as
             return -1; // single-head model: queue busy until drain point
         } fi
         let sequence = self.next_sequence;
-        self.head_op = op_id;
-        self.depth = self.depth + 1;
-        self.next_sequence = self.next_sequence + 1;
+        set self.head_op <- op_id;
+        set self.depth <- self.depth + 1;
+        set self.next_sequence <- self.next_sequence + 1;
         return sequence;
     }
 
@@ -49,7 +49,7 @@ define durable actor TenantQueue as
         if (self.claimed_op != -1) {
             return false; // actor owns at most one claimed turn across locks
         } fi
-        self.claimed_op = op_id;
+        set self.claimed_op <- op_id;
         return true;
     }
 
@@ -58,15 +58,15 @@ define durable actor TenantQueue as
         if (self.claimed_op != op_id) {
             return false;
         } fi
-        self.claimed_op = -1;
-        self.head_op = -1;
-        self.depth = self.depth - 1;
+        set self.claimed_op <- -1;
+        set self.head_op <- -1;
+        set self.depth <- self.depth - 1;
         return true;
     }
 
     fnc begin_shutdown() -> void {
         // Reject enqueue and claim; permit finish/cancellation while draining.
-        self.running = false;
+        set self.running <- false;
     }
 end
 
