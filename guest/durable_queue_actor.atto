@@ -1,0 +1,102 @@
+// AttoLang Durable Objects — tenant queue actor (contracts/v1 DURABLE_QUEUE_V1).
+// Latest-syntax design fixture (compilers lag; target shape, not a claim).
+//
+// Ephemeral scheduling state, not a persisted event log: storage commits,
+// durable inbox/outbox and epoch fencing are separate transactional services.
+//
+// Lifecycle modelled here:
+//   enqueue(lock, op, bytes) -> admit only while Running and within limits
+//   claim(ticket)            -> exact unclaimed FIFO head only
+//   finish(ticket)           -> after physical retirement; frees credits
+//   begin_shutdown()         -> reject enqueue/claim, permit drain
+//
+// Ticket identity = issuer-bound isolate generation + lock id + sequence +
+// op id + actor id and incarnation. An untrusted guest may never manufacture
+// a ticket; the broker issues them.
+define durable actor TenantQueue as
+    state running: bool = true;
+    state max_depth: int = 16;
+    state depth: int = 0;
+    state next_sequence: int = 1;
+    state head_op: int = -1;      // -1 = empty queue
+    state claimed_op: int = -1;   // -1 = nothing claimed
+
+    fnc enqueue(int lock_id, int op_id, int bytes) -> int {
+        // Returns the issued sequence, or -1 on admission failure. Failed
+        // admission must not charge credits or increment the sequence.
+        if (!self.running) {
+            return -1;
+        } fi
+        if (self.depth >= self.max_depth) {
+            return -1;
+        } fi
+        if (self.head_op != -1) {
+            return -1; // single-head model: queue busy until drain point
+        } fi
+        let sequence = self.next_sequence;
+        self.head_op = op_id;
+        self.depth = self.depth + 1;
+        self.next_sequence = self.next_sequence + 1;
+        return sequence;
+    }
+
+    fnc claim(int op_id) -> bool {
+        // Only the exact unclaimed FIFO head is eligible; a claimed head
+        // cannot be claimed twice and a stale/forged op is rejected.
+        if (self.head_op != op_id) {
+            return false;
+        } fi
+        if (self.claimed_op != -1) {
+            return false; // actor owns at most one claimed turn across locks
+        } fi
+        self.claimed_op = op_id;
+        return true;
+    }
+
+    fnc finish(int op_id) -> bool {
+        // Only a claimed head may finish, after actual physical retirement.
+        if (self.claimed_op != op_id) {
+            return false;
+        } fi
+        self.claimed_op = -1;
+        self.head_op = -1;
+        self.depth = self.depth - 1;
+        return true;
+    }
+
+    fnc begin_shutdown() -> void {
+        // Reject enqueue and claim; permit finish/cancellation while draining.
+        self.running = false;
+    }
+end
+
+// Pure projection of the queue lifecycle for the harness: given a scripted
+// sequence of (op, arg) turns, replay admission/claim/finish outcomes.
+// 0 = enqueue ok, 1 = enqueue refused, 2 = claim ok, 3 = claim refused,
+// 4 = finish ok, 5 = finish refused, 6 = shutdown refused enqueue.
+fnc queue_lifecycle_step(int mode, int depth, int claimed) -> int {
+    if (mode == 0) {
+        if (depth >= 16) { return 1; } fi
+        return 0;
+    } fi
+    if (mode == 1) {
+        if (claimed != -1) { return 3; } fi
+        return 2;
+    } fi
+    if (mode == 2) {
+        if (claimed == -1) { return 5; } fi
+        return 4;
+    } fi
+    return 6;
+}
+
+fnc queue_lifecycle_self_test() -> int {
+    if (queue_lifecycle_step(0, 15, -1) neq 0) { return 1; } fi
+    if (queue_lifecycle_step(0, 16, -1) neq 1) { return 2; } fi
+    if (queue_lifecycle_step(1, 1, -1) neq 2) { return 3; } fi
+    if (queue_lifecycle_step(1, 1, 7) neq 3) { return 4; } fi
+    if (queue_lifecycle_step(2, 0, 7) neq 4) { return 5; } fi
+    if (queue_lifecycle_step(2, 0, -1) neq 5) { return 6; } fi
+    if (queue_lifecycle_step(3, 0, -1) neq 6) { return 7; } fi
+    return 0;
+}

@@ -1,8 +1,41 @@
 // Restricted compiler-backed durable actor profile; broker owns storage.
 // The compiler checks this actual receive AST before lowering the turn.
+//
+// Latest-syntax design fixture (compilers lag; target shape, not a claim):
+//   - epoch fencing: a stale-epoch mail is rejected without mutating state
+//   - snapshot envelope: (epoch, count) published after every committed turn
+//   - bounded receive: at most one turn per claim, no reentrancy
 define durable actor Counter as
     state count: int = 0;
+    state epoch: int = 0;
+    state last_snapshot_epoch: int = -1;
+
+    // Publish a snapshot when the broker asks; the broker stores it.
+    // Domain: 0..1_000_000_000. -1 is rejection, never a valid snapshot.
+    fnc snapshot() -> (int, int) {
+        return (self.epoch, self.count);
+    }
+
+    receive(ActorMail<(int, int)> mail) -> void {
+        val (mail_epoch, delta) = mail.value;
+        // Epoch fencing: stale or future epochs fail closed, no mutation.
+        if (mail_epoch neq self.epoch) {
+            return;
+        } fi
+        if (delta < 0 || delta > 1000000000) {
+            return;
+        } fi
+        if (self.count > 1000000000 - delta) {
+            return;
+        } fi
+        self.count = self.count + delta;
+        self.last_snapshot_epoch = self.epoch;
+    }
+
     receive(ActorMail<int> mail) -> void {
-        self.count = self.count + mail.value;
+        // Reincarnation: a new epoch invalidates every in-flight mail from
+        // the previous incarnation; state survives via the broker snapshot.
+        self.epoch = mail.value;
+        self.last_snapshot_epoch = -1;
     }
 end
