@@ -1,0 +1,152 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef (2026-12-23). NOT compiler-verified.
+// Written against the newest ratified and TARGET constructs on purpose, so the
+// atto-source.* compilers have a real program to catch up to. Every construct
+// is traced to its spec chapter in docs/TIP_CONSTRUCTS.md.
+//
+// Durable object identity (spec/DURABLE_OBJECTS_V1.md "Identity and lifecycle"):
+//   logical key   = (authenticated tenant, namespace, object name)
+//   execution key = (tenant, isolate generation, actor id, actor generation)
+// The tenant is NEVER inferred from an untrusted payload: TenantId values are
+// minted only by the authenticated gateway capability below.
+
+import hash from std.crypto.hash;      // static imports v2: namespace is the default kind
+import ns text from std.text;          // `ns` is an exact synonym for `namespace`
+
+// --- opaque newtypes ---------------------------------------------------------
+// language/opaque-newtypes-bounds-const-generics-v1.md: a newtype is a distinct
+// nominal type; reading a LockId never yields a u64-typed argument, and the
+// `where` bound is checked at every try_from.
+
+define pub newtype TenantId(string)
+  where value.length gte 1 and value.length lte 128;
+end
+
+define pub newtype NamespaceName(string)
+  where value.length gte 1 and value.length lte 64;
+end
+
+define pub newtype ObjectName(string)
+  where value.length gte 1 and value.length lte 512;
+end
+
+define pub newtype OperationId(string)
+  where value.length gte 1 and value.length lte 128;
+end
+
+// PUBLIC_API_V1 rule 8: guest data cannot fabricate another tenant's lock.
+// LockId has no public constructor; only lock_queue.LockRegistry mints one.
+define pub newtype LockId(u64)
+  where value gt 0;
+end
+
+define pub newtype Epoch(u64);
+define pub newtype Revision(u64);
+define pub newtype IsolateGeneration(u64);
+
+// --- value identity ------------------------------------------------------------
+// language/value-classes-v1.md: field-wise nominal equality via `eq`; `==` on a
+// value class is a compile error because values carry no reference identity.
+
+define pub value class DurableObjectId as
+  pub final TenantId tenant;
+  pub final NamespaceName object_namespace;
+  pub final ObjectName name;
+  pub final string digest;
+
+  constructor(TenantId tenant, NamespaceName object_namespace, ObjectName name) {
+    self.tenant = tenant;
+    self.object_namespace = object_namespace;
+    self.name = name;
+    self.digest = object_digest(tenant, object_namespace, name);
+  }
+end
+
+define pub value class ExecutionKey as
+  pub final TenantId tenant;
+  pub final IsolateGeneration isolate;
+  pub final u64 actor_id;
+  pub final u64 actor_generation;
+
+  constructor(TenantId tenant, IsolateGeneration isolate, u64 actor_id, u64 actor_generation) {
+    self.tenant = tenant;
+    self.isolate = isolate;
+    self.actor_id = actor_id;
+    self.actor_generation = actor_generation;
+  }
+end
+
+// Domain-separated, length-prefixed digest: "a/bc" + "d" can never collide
+// with "a/b" + "cd". Return-first callable header + `::` body + `^` return
+// (language/return-first-and-begin-callables-v1.md, return-shorthand-and-sequences-v1.md).
+fnc string <- object_digest(TenantId tenant, NamespaceName object_namespace, ObjectName name) ::
+  val framed = text.length_prefixed([
+    "atto.durable-object.id.v1",
+    tenant.value,
+    object_namespace.value,
+    name.value
+  ]);
+  ^ hash.sha256_hex(framed);
+end
+
+// --- receiver methods ------------------------------------------------------------
+// language/callable-body-styles-v1.md: out-of-line `mtd (self: T)` receivers.
+
+mtd (self: DurableObjectId) same_tenant(TenantId other) -> bool :: self.tenant eq other end
+
+mtd (self: DurableObjectId) display() -> string {
+  ^ "${self.tenant.value}/${self.object_namespace.value}/${self.name.value}";
+}
+
+mtd (self: ExecutionKey) is_stale_against(IsolateGeneration current) -> bool {
+  ^ self.isolate.value < current.value;
+}
+
+// --- authenticated minting -------------------------------------------------------
+// language/capability-declarations-v1.md: authority is a declared, scoped,
+// non-delegable capability, never a lexical spelling.
+
+define pub capability TenantAuthority for durable.tenant.authenticate as
+  resource TenantId
+  scope tenant
+  delegable false
+  revocable true
+end
+
+define pub enum IdError as
+  EmptyComponent(string)
+  ComponentTooLong(string, int)
+  Unauthenticated
+end
+
+// Value-conditional expression (spec/27-value-conditionals-and-do-if.md).
+fnc component_error(string component, string raw) -> IdError {
+  ^ if raw.length eq 0 then IdError.EmptyComponent(component)
+    else IdError.ComponentTooLong(component, raw.length) fi;
+}
+
+// `using` capability parameter (language/capability-declarations-v1.md): the
+// caller must hold TenantAuthority; the tenant is read from it, never supplied.
+pub fnc id_from_name(
+  using TenantAuthority authority,
+  NamespaceName object_namespace,
+  string raw_name
+) -> Result<DurableObjectId, IdError> {
+  val tenant = authority.subject();
+  val name = ObjectName.try_from(raw_name)
+    .map_err(|_| -> component_error("name", raw_name))?;
+  ^ Ok(new DurableObjectId(tenant, object_namespace, name));
+}
+
+pub fnc id_from_string(using TenantAuthority authority, string encoded) -> Result<DurableObjectId, IdError> {
+  // "<namespace>/<name>"; tenant always comes from the authority, never the string.
+  return match<Result<DurableObjectId, IdError>> encoded.split_once("/") over
+    on None : Result<DurableObjectId, IdError> -> Err(IdError.EmptyComponent("namespace")),
+    on Some(("", _)) : Result<DurableObjectId, IdError> -> Err(IdError.EmptyComponent("namespace")),
+    on Some((_, "")) : Result<DurableObjectId, IdError> -> Err(IdError.EmptyComponent("name")),
+    on Some((ns_text, name_text)) : Result<DurableObjectId, IdError> -> {
+      val object_namespace = NamespaceName.try_from(ns_text)
+        .map_err(|_| -> component_error("namespace", ns_text))?;
+      ^ id_from_name(using authority, object_namespace, name_text);
+    }
+  end;
+}

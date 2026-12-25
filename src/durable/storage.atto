@@ -1,0 +1,371 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Event journal, receipts, outbox and schema for event-sourced durable objects.
+//
+// Normative sources: architecture/event-sourced-actors-v1.md (decide/append/
+// apply, canonical envelope, hash chain, snapshots-as-accelerators, outbox),
+// language/schema-contracts-migrations-v1.md (`define schema`, `implements`,
+// `extends`, `conforms`), language/checked-template-literals-v1.md (`sql<...>`),
+// language/actor-persistence-v1.md (ActorPersistence / ActorCheckpointStore).
+// The SQLite layout mirrors tests/event_journal_sqlite_reference_v1.mjs (v3).
+
+import ids from +src/durable/ids;
+import sqlite from std.db.sqlite;
+import hash from std.crypto.hash;
+import time from std.time;
+import schema from std.schema;
+
+// --- errors --------------------------------------------------------------------
+
+define pub enum StorageError as
+  StaleEpoch(ids.Epoch, ids.Epoch)                  // presented, current
+  RevisionConflict(ids.Revision, ids.Revision)      // expected, actual
+  ReplayMismatch(ids.OperationId)                   // same op id, different request
+  ReceiptExpired(ids.OperationId)                   // outside the dedupe horizon
+  ChainBroken(ids.Revision)                         // digest chain does not validate
+  UnknownEventVersion(int)
+  QuotaExceeded(string)
+  Io(string)
+end
+
+// --- canonical envelope ----------------------------------------------------------
+// Every committed event carries enough immutable metadata to decode, authorize,
+// order and verify it without mutable process-local state (event-sourced §5).
+
+define pub struct EventEnvelope<E> as
+  ids.DurableObjectId stream;
+  ids.Revision sequence;
+  ids.Epoch writer_epoch;
+  ids.OperationId operation;
+  int schema_version;
+  string previous_digest;
+  string digest;
+  E payload;
+end
+
+define pub struct CommandReceipt<R> as
+  ids.OperationId operation;
+  string request_digest;
+  ids.Revision first_sequence;
+  ids.Revision last_sequence;
+  R reply;
+end
+
+define pub struct OutboxIntent as
+  string topic;
+  Bytes payload;
+end
+
+define pub struct Snapshot<S> as
+  ids.Revision at;
+  string at_digest;   // binds the snapshot to the exact verified event prefix
+  S state;
+end
+
+define pub struct AppendBatch<E, R> as
+  ids.DurableObjectId stream;
+  ids.Epoch writer_epoch;
+  ids.Revision expected;
+  ids.OperationId operation;
+  string request_digest;
+  List<E> events;
+  List<OutboxIntent> outbox;
+  R reply;
+end
+
+// The hash chain: digest(n) binds stream identity, sequence, previous digest,
+// event type/schema, operation, writer epoch and canonical payload.
+pub fnc string <- genesis_digest(ids.DurableObjectId stream) :: hash.sha256_hex("atto.journal.genesis.v1|" + stream.digest) end
+
+pub fnc chain_digest(
+  ids.DurableObjectId stream,
+  ids.Revision sequence,
+  ids.Epoch epoch,
+  ids.OperationId operation,
+  int schema_version,
+  string previous,
+  Bytes canonical_payload
+) -> string {
+  ^ hash.sha256_hex(hash.length_prefixed([
+    "atto.journal.event.v3",
+    stream.digest,
+    sequence.value.to_string(),
+    epoch.value.to_string(),
+    operation.value,
+    schema_version.to_string(),
+    previous,
+    canonical_payload.to_hex()
+  ]));
+}
+
+// --- journal contract ---------------------------------------------------------------
+// The provider owns ordered events, append CAS, stable receipts, replay and outbox.
+// Reducers never see this interface: they are pure (see counter.atto).
+
+define pub interface EventJournal<S, E, R> as
+  // Atomically: CAS expected revision + writer epoch, append events, persist the
+  // receipt and the outbox rows. A failed transaction leaves all four unchanged.
+  susp fnc append(AppendBatch<E, R> batch) -> Result<CommandReceipt<R>, StorageError>;
+
+  // Read-only receipt resolution: a new owner returns the ORIGINAL receipt for a
+  // retried operation without appending another event.
+  susp fnc receipt(ids.DurableObjectId stream, ids.OperationId operation)
+    -> Result<Option<CommandReceipt<R>>, StorageError>;
+
+  susp fnc latest_snapshot(ids.DurableObjectId stream) -> Result<Option<Snapshot<S>>, StorageError>;
+
+  // Bounded replay: never more than max_events per call, cancellation-checked.
+  susp fnc suffix(ids.DurableObjectId stream, ids.Revision after, int max_events)
+    -> Result<List<EventEnvelope<E>>, StorageError>;
+
+  susp fnc install_epoch(ids.DurableObjectId stream, ids.Epoch epoch) -> Result<ids.Epoch, StorageError>;
+end
+
+define pub trait ActorPersistence<S> as
+  susp fnc load_state(ids.DurableObjectId stream) -> Result<Option<Snapshot<S>>, StorageError>;
+  susp fnc save_state(Snapshot<S> snapshot) -> Result<ids.Revision, StorageError>;
+end
+
+// --- declarative schema ----------------------------------------------------------------
+// The four v3 tables. `atto migrate` derives the v2 -> v3 migration; it must
+// preserve original committed event bytes (event-sourced §10: no history rewrite).
+
+define pub schema DurableJournalDb
+  implements schema.MigratableSchema, schema.AuditableSchema
+  extends sqlite.SqliteSchema
+  conforms EventJournalContract
+as
+  version 3;
+
+  table streams as
+    string id primary key;
+    u64 epoch check (epoch > 0);
+    u64 revision check (revision >= 0);
+    string head;
+  end
+
+  table events as
+    string stream references streams(id);
+    u64 seq check (seq > 0);
+    u64 epoch;
+    string op;
+    i64 delta;
+    string previous;
+    string digest;
+    int schema_version;
+    primary key (stream, seq);
+  end
+
+  table receipts as
+    string stream;
+    string op;
+    string request;
+    u64 first_seq;
+    u64 seq;
+    primary key (stream, op);
+    foreign key (stream, first_seq) references events(stream, seq);
+    foreign key (stream, seq) references events(stream, seq);
+  end
+
+  // Durable alarms (SqliteDurableStore.hpp layout): idempotent by name.
+  table alarms as
+    string tenant;
+    string space;
+    string object_id;
+    string name;
+    i64 due_ms check (due_ms >= 0);
+    primary key (tenant, space, object_id, name);
+  end
+
+  table outbox as
+    string stream;
+    string op;
+    u64 seq;
+    primary key (stream, seq);
+    foreign key (stream, seq) references events(stream, seq);
+  end
+end
+
+// --- SQLite reference provider ---------------------------------------------------------
+// Checked template literals: the SQL is validated against DurableJournalDb at
+// compile time; `?n` placeholders are always bound parameters.
+
+define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
+  private sqlite.SerialService db;
+  private int max_batch;
+
+  constructor(take! sqlite.SerialService db, int max_batch) {
+    self.db = take! db;
+    self.max_batch = max_batch;
+  }
+
+  // Overload by source-visible arity (spec/27-aot-overloads §1): the 1-ary form
+  // defaults the batch limit. Not `overload`: there is no such keyword.
+  constructor(take! sqlite.SerialService db) {
+    self(take! db, 64);
+  }
+
+  pub susp fnc append(AppendBatch<i64, Bytes> batch) -> Result<CommandReceipt<Bytes>, StorageError> {
+    guard batch.events.length lte self.max_batch {
+      return Err(StorageError.QuotaExceeded("events per batch"));
+    }
+    // Each outbox row is keyed by the event that carries it.
+    guard batch.outbox.length lte batch.events.length {
+      return Err(StorageError.QuotaExceeded("outbox rows exceed events"));
+    }
+    with timeout(2s) {
+      using await self.db.begin_immediate() as tx {
+        val head = await tx.query_one<(u64, u64, string)>(
+          sql<DurableJournalDb>"SELECT epoch, revision, head FROM streams WHERE id = ?1",
+          [batch.stream.digest]
+        );
+        val (epoch, revision, head_digest) = head.or_else(|| -> (0, 0, genesis_digest(batch.stream)));
+        guard epoch eq batch.writer_epoch.value {
+          return Err(StorageError.StaleEpoch(batch.writer_epoch, ids.Epoch(epoch)));
+        }
+        guard revision eq batch.expected.value {
+          return Err(StorageError.RevisionConflict(batch.expected, ids.Revision(revision)));
+        }
+        // Existing receipt for this op id? Identical request returns the original
+        // reply; a different request under the same op id is a hard error.
+        do match<void> await self.receipt_in(tx, batch.stream, batch.operation) over
+          on Some(prior) when prior.request_digest eq batch.request_digest -> { return Ok(prior); }
+          on Some(_) -> { return Err(StorageError.ReplayMismatch(batch.operation)); }
+          on None -> {}
+        end
+
+        let mut previous = head_digest;
+        let mut seq = revision;
+        for delta in batch.events do
+          set seq <- seq + 1;
+          val digest = chain_digest(batch.stream, ids.Revision(seq), batch.writer_epoch,
+            batch.operation, 1, previous, Bytes.from_i64_be(delta));
+          await tx.execute(
+            sql<DurableJournalDb>"INSERT INTO events(stream, seq, epoch, op, delta, previous, digest, schema_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            [batch.stream.digest, seq, batch.writer_epoch.value, batch.operation.value, delta, previous, digest]
+          );
+          set previous <- digest;
+        done
+        for (index, _) in batch.outbox.enumerate() do
+          await tx.execute(
+            sql<DurableJournalDb>"INSERT INTO outbox(stream, op, seq) VALUES (?1, ?2, ?3)",
+            [batch.stream.digest, batch.operation.value, revision + 1 + index]
+          );
+        done
+        await tx.execute(
+          sql<DurableJournalDb>"INSERT INTO streams(id, epoch, revision, head) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET revision = ?3, head = ?4",
+          [batch.stream.digest, batch.writer_epoch.value, seq, previous]
+        );
+        await tx.execute(
+          sql<DurableJournalDb>"INSERT INTO receipts(stream, op, request, first_seq, seq) VALUES (?1, ?2, ?3, ?4, ?5)",
+          [batch.stream.digest, batch.operation.value, batch.request_digest, revision + 1, seq]
+        );
+        await tx.commit();
+        ^ Ok(CommandReceipt(
+          operation: batch.operation,
+          request_digest: batch.request_digest,
+          first_sequence: ids.Revision(revision + 1),
+          last_sequence: ids.Revision(seq),
+          reply: batch.reply
+        ));
+      }
+    }
+  }
+
+  pub susp fnc receipt(ids.DurableObjectId stream, ids.OperationId operation)
+    -> Result<Option<CommandReceipt<Bytes>>, StorageError> {
+    using await self.db.begin_read() as tx {
+      ^ Ok(await self.receipt_in(tx, stream, operation));
+    }
+  }
+
+  private susp fnc receipt_in(sqlite.Transaction tx, ids.DurableObjectId stream, ids.OperationId operation)
+    -> Option<CommandReceipt<Bytes>> {
+    // The v3 receipts table stores no reply bytes; for the counter stream the
+    // original reply is the folded value at the receipt's last sequence, so it
+    // is recomputed from committed history rather than from current state.
+    val row = await tx.query_optional<(string, u64, u64, i64)>(
+      sql<DurableJournalDb>"SELECT r.request, r.first_seq, r.seq, (SELECT COALESCE(SUM(e.delta), 0) FROM events e WHERE e.stream = r.stream AND e.seq <= r.seq) FROM receipts r WHERE r.stream = ?1 AND r.op = ?2",
+      [stream.digest, operation.value]
+    );
+    ^ row.map(|(request, first, last, folded)| -> CommandReceipt(
+      :operation,
+      request_digest: request,
+      first_sequence: ids.Revision(first),
+      last_sequence: ids.Revision(last),
+      reply: Bytes.from_i64_be(folded)
+    ));
+  }
+
+  pub susp fnc latest_snapshot(ids.DurableObjectId stream) -> Result<Option<Snapshot<int>>, StorageError> {
+    // The v3 reference journal keeps no snapshots: full replay is always valid.
+    ^ Ok(None);
+  }
+
+  pub susp fnc suffix(ids.DurableObjectId stream, ids.Revision after, int max_events)
+    -> Result<List<EventEnvelope<i64>>, StorageError> {
+    guard max_events gte 1 and max_events lte self.max_batch {
+      return Err(StorageError.QuotaExceeded("replay page"));
+    }
+    using await self.db.begin_read() as tx {
+      val rows = await tx.query_all<(u64, u64, string, i64, string, string, int)>(
+        sql<DurableJournalDb>"SELECT seq, epoch, op, delta, previous, digest, schema_version FROM events WHERE stream = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        [stream.digest, after.value, max_events]
+      );
+      ^ Ok(rows.iter()
+        .map(|(seq, epoch, op, delta, previous, digest, version)| -> EventEnvelope(
+          :stream,
+          sequence: ids.Revision(seq),
+          writer_epoch: ids.Epoch(epoch),
+          operation: ids.OperationId(op),
+          schema_version: version,
+          previous_digest: previous,
+          :digest,
+          payload: delta
+        ))
+        .collect(max_items = max_events));
+    }
+  }
+
+  pub susp fnc install_epoch(ids.DurableObjectId stream, ids.Epoch epoch) -> Result<ids.Epoch, StorageError> {
+    using await self.db.begin_immediate() as tx {
+      val current = await tx.query_optional<u64>(
+        sql<DurableJournalDb>"SELECT epoch FROM streams WHERE id = ?1", [stream.digest]);
+      // Fencing token only: monotonic, never an ownership election.
+      unless current.map(|e| -> epoch.value gt e).unwrap_or(true) {
+        return Err(StorageError.StaleEpoch(epoch, ids.Epoch(current.unwrap_or(0))));
+      }
+      await tx.execute(
+        sql<DurableJournalDb>"INSERT INTO streams(id, epoch, revision, head) VALUES (?1, ?2, 0, ?3) ON CONFLICT(id) DO UPDATE SET epoch = ?2",
+        [stream.digest, epoch.value, genesis_digest(stream)]
+      );
+      await tx.commit();
+      ^ Ok(epoch);
+    }
+  }
+end
+
+// Verify a replayed page against the chain before any reducer sees it.
+// A partial or broken chain fails closed (event-sourced §7: no ready actor
+// from a partial replay).
+pub fnc verify_chain(
+  ids.DurableObjectId stream,
+  string previous,
+  List<EventEnvelope<i64>> page
+) -> Result<string, StorageError> {
+  let mut cursor = previous;
+  for envelope in page do
+    guard envelope.previous_digest eq cursor {
+      return Err(StorageError.ChainBroken(envelope.sequence));
+    }
+    guard envelope.schema_version eq 1 {
+      return Err(StorageError.UnknownEventVersion(envelope.schema_version));
+    }
+    val expected = chain_digest(stream, envelope.sequence, envelope.writer_epoch,
+      envelope.operation, envelope.schema_version, cursor, Bytes.from_i64_be(envelope.payload));
+    guard expected eq envelope.digest {
+      return Err(StorageError.ChainBroken(envelope.sequence));
+    }
+    set cursor <- envelope.digest;
+  done
+  ^ Ok(cursor);
+}
