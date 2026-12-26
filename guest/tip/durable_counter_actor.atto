@@ -1,0 +1,17 @@
+// Restricted compiler-backed durable actor profile; broker owns storage.
+// The compiler checks this actual receive AST before lowering the turn.
+// mail.value is a delta: only positive deltas that stay within the
+// 0..1_000_000_000 domain are applied; anything else is rejected and
+// leaves the committed count unchanged (fail closed, never wrap).
+define durable actor Counter as
+    state count: int = 0;
+    receive(ActorMail<int> mail) -> void {
+        if mail.value <= 0 || mail.value > 1000000000 do
+            return;
+        fi
+        if self.count > 1000000000 - mail.value do
+            return;
+        fi
+        set self.count <- self.count + mail.value;
+    }
+end
