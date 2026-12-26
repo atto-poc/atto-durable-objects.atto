@@ -9,8 +9,10 @@ The Atto files under `src/` and `tests/scenarios/` deliberately use the newest
 ratified **and** TARGET constructs, including ones no backend accepts yet. Their
 job is to give the `atto-source.*` compilers a real, coherent program to
 converge on. Nothing here is a claim of compiler support or guest execution. The
-executed legacy lanes are still `guest/durable_counter.atto` and
-`guest/durable_counter_actor.atto`, and their CI is unchanged.
+executed legacy lanes are `guest/durable_counter.atto` and
+`guest/durable_counter_actor.atto`. On 2026-12-26 they were restored to the
+exact bytes of their last green guest run; the unverified modernized copies
+are in `guest/tip/` (see `guest/tip/README.md`).
 
 | File | Role |
 | --- | --- |
