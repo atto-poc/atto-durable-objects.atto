@@ -1,0 +1,108 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Durable Objects service entry point: one tenant isolate, a supervised
+// directory and a binary gateway listener.
+//
+// Constructs: `pub susp fnc main` + `trap!` at the edge (language/trap-result-v1.md),
+// scoped `using` resources and telemetry spans, `with timeout(...)`
+// (language/scoped-resource-timeout-v1.md), `defer` LIFO cleanup
+// (decisions/2026-12-22-drop-cleanup-ordering.md), I/O direction operators
+// `<<` / `>>` (language/io-direction-shorthand-v1.md), pipeline subject
+// patterns (language/pipeline-control-subject-patterns-v1.md), checked template
+// strings, host permissions (language/host-permissions-v1.md).
+
+import cli from std.cli;
+import net from std.net;
+import stdio from std.io;
+import telemetry from std.telemetry;
+import ids from +src/durable/ids;
+import counter from +src/durable/counter;
+import directory from +src/durable/directory;
+import wire from +src/durable/wire;
+
+#![permissions(net.listen("127.0.0.1:18790"), fs.read_write("./data"))]
+
+pub susp fnc main() -> int {
+  val Result<int, Error> outcome = trap! await serve();
+  ^ outcome |> match |result| over
+    on Ok(code) -> code,
+    on Err(error) -> {
+      stdio.err << "durable-objects: ${error.message}";
+      1
+    }
+  end;
+}
+
+susp fnc serve() -> int {
+  val args = cli.parse();
+  val authority = (await ids.TenantAuthority.from_host_admission(args.get_string("tenant"))).or_throw();
+  val dir = await spawn directory.DurableDirectory() with {
+    init {
+      database_path = args.get_string("db", default = "./data/durable.sqlite");
+      tenant = authority.subject();
+      generation = ids.IsolateGeneration(1);
+    }
+  };
+  // Supervisor termination drains children: state cleanup runs before the
+  // incarnation reports TERMINATED (drop/cleanup ordering decision, rule 5).
+  defer || -> { terminate! dir; };
+
+  using await net.listen_tcp("127.0.0.1", 18790, backlog = 64) as listener {
+    stdio.out << "listening ${listener.port}";
+    loop {
+      val conn = await listener.accept();
+      // One task per connection; frames on one connection are processed in
+      // order, exclusive turns per object are enforced by the directory.
+      do nb task { await handle_connection(take! conn, dir, using authority); };
+    }
+  }
+}
+
+susp fnc handle_connection(
+  take! net.TcpStream conn,
+  ActorRef<directory.DurableDirectory> dir,
+  using ids.TenantAuthority authority
+) -> void {
+  using conn as stream {
+    loop {
+      val Result<Option<Bytes>, IoError> next = (stream.frames(max_bytes = 4096) >>);
+      val frame_bytes = match<Option<Bytes>> next over
+        on Ok(Some(bytes)) -> Some(bytes),
+        on Ok(None) -> None,
+        on Err() -> None
+      end;
+      guard frame_bytes.is_some() { return; }
+
+      using telemetry.span("durable.frame") as span {
+        with timeout(2s) {
+          val reply = match<string> wire.decode(frame_bytes.unwrap()) over
+            on Ok(frame) -> await dispatch(frame, dir, using authority),
+            on Err(error) -> "ERR frame ${error}"
+          end;
+          span.set_attribute("durable.reply", reply);
+          stream << reply;
+        }
+      }
+    }
+  }
+}
+
+susp fnc dispatch(
+  wire.GatewayFrame frame,
+  ActorRef<directory.DurableDirectory> dir,
+  using ids.TenantAuthority authority
+) -> string {
+  ^ match<string> ids.id_from_name(using authority, frame.object_namespace, frame.object_name) over
+    on Err(error) -> "ERR id ${error}",
+    on Ok(target) -> {
+      val stub = new directory.DurableStub(dir, target);
+      val reply = await stub.send(frame.command, frame.operation);
+      ^ match<string> reply over
+        on Ok(r) when r.replayed -> "OK ${r.value} rev=${r.revision.value} replay",
+        on Ok(r) -> "OK ${r.value} rev=${r.revision.value}",
+        on Err(counter.CounterFailure.Rejected(why)) -> "REJECT ${why}",
+        on Err(counter.CounterFailure.Fenced(epoch)) -> "FENCED ${epoch.value}",
+        on Err(failure) -> "ERR ${failure}"
+      end;
+    }
+  end;
+}

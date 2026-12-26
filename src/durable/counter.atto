@@ -1,0 +1,296 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// The bounded durable counter, rebuilt as an event-sourced durable object.
+//
+// Same domain as guest/durable_counter.atto (kept as the executed legacy lane):
+//   count in 0..=1_000_000_000; Increment(delta) needs 1 <= delta and no
+//   overflow past MAX; Read never changes state. Anything else fails closed.
+//
+// Command protocol (architecture/event-sourced-actors-v1.md §4):
+//   authenticate -> dedupe -> decide (pure) -> append (atomic CAS + receipt
+//   + outbox) -> apply (pure reducer, identical to recovery) -> reply.
+
+import actors from std.actors;
+import time from std.time;
+import telemetry from std.telemetry;
+import ids from +src/durable/ids;
+import storage from +src/durable/storage;
+
+define pub const MAX_COUNT: int = 1000000000;
+define pub const MILESTONE_EVERY: int = 1000;
+
+// --- domain -------------------------------------------------------------------
+
+define pub enum CounterCommand as
+  Increment(int)
+  Read
+end
+
+// One event kind today; schema_version on the envelope versions it.
+define pub enum CounterEvent as
+  Incremented(int)
+end
+
+define pub enum Rejection as
+  NonPositiveDelta(int)
+  DeltaOutOfDomain(int)
+  WouldExceed(int, int)
+  CorruptSnapshot(int)
+end
+
+// Pattern enum (language/pattern-enums-v1.md): three disjoint predicates that
+// provably cover all of i64 — no wildcard needed, and dropping any member is a
+// compile-time coverage error with a typed counterexample.
+define pub enum CountBand as
+  Negative -> on < 0
+  InDomain -> on 0..=1000000000
+  Overflow -> on > 1000000000
+end
+
+// --- pure decision function ------------------------------------------------------
+// design-by-contract-v1: requires/ensures are checked obligations, not comments.
+// Return-first header `fnc T <- name(...)` with a `::` body.
+
+pub fnc Result<List<CounterEvent>, Rejection> <- decide(int committed, CounterCommand command)
+  requires committed gte 0 and committed lte MAX_COUNT;
+  ensures |result| -> result.is_err() or result.unwrap().length lte 1;
+::
+  ^ match<Result<List<CounterEvent>, Rejection>> command over
+    on CounterCommand.Read -> Ok([]),
+    on CounterCommand.Increment(delta) when delta lte 0 -> Err(Rejection.NonPositiveDelta(delta)),
+    on CounterCommand.Increment(delta) when delta gt MAX_COUNT -> Err(Rejection.DeltaOutOfDomain(delta)),
+    on CounterCommand.Increment(delta) when committed gt MAX_COUNT - delta -> Err(Rejection.WouldExceed(committed, delta)),
+    on CounterCommand.Increment(delta) -> Ok([CounterEvent.Incremented(delta)])
+  end;
+end
+
+// The ONE reducer, used for live operation and for recovery. Deterministic:
+// no clock, randomness, host identity or I/O (event-sourced §6).
+pub fnc apply(int state, CounterEvent event) -> Result<int, Rejection>
+  requires state gte 0 and state lte MAX_COUNT;
+  ensures |result| -> result.is_err() or (result.unwrap() gte 0 and result.unwrap() lte MAX_COUNT);
+::
+  ^ match<Result<int, Rejection>> event over
+    on CounterEvent.Incremented(delta) when delta gte 1 and state lte MAX_COUNT - delta -> Ok(state + delta),
+    on CounterEvent.Incremented(delta) -> Err(Rejection.WouldExceed(state, delta))
+  end;
+end
+
+// S(n) = fold(apply, S(k), E[k+1..n]). `?` inside the lambda returns from the
+// lambda only (spec/07 `?` eligibility), so try_fold short-circuits cleanly.
+pub fnc replay(int snapshot, List<CounterEvent> suffix) -> Result<int, Rejection> {
+  guard snapshot |> match |s| over
+      on CountBand.InDomain -> true,
+      on _ -> false
+    end {
+    return Err(Rejection.CorruptSnapshot(snapshot));
+  }
+  ^ suffix.iter().try_fold(snapshot, |acc, event| -> apply(acc, event));
+}
+
+// Outbox intents are decided alongside events, never produced by the reducer.
+fnc milestones(int before, int after) -> List<storage.OutboxIntent> {
+  ^ if after / MILESTONE_EVERY gt before / MILESTONE_EVERY
+    then [storage.OutboxIntent(topic: "counter.milestone", payload: Bytes.from_i64_be(after))]
+    else [] fi;
+}
+
+// --- legacy scalar ABI, re-derived from decide ----------------------------------------
+// Exactly the contract of guest/durable_counter.atto's durable_counter_next: op
+// 1 = increment, op 2 = read (delta must be 0), anything else and every rejection
+// is -1. Typed match arms (`on P : T ->`) and ADT payload discard (`Err()`).
+
+pub fnc durable_counter_next(int committed, int op, int delta) -> int {
+  unless committed |> match |c| over on CountBand.InDomain -> true, on _ -> false end {
+    ^ -1;
+  }
+  val Option<CounterCommand> command = switch<Option<CounterCommand>> (op, delta) over
+    case (2, 0) -> Some(CounterCommand.Read),
+    case (2, _) -> None,
+    case (1, d) -> Some(CounterCommand.Increment(d)),
+    default -> None
+  end;
+  ^ maybe
+    Some(cmd) ?= command;
+    Ok(events) ?= decide(committed, cmd);
+    Ok(next) ?= replay(committed, events);
+    next
+  else
+    None -> -1;
+    Err() -> -1;
+  end;
+}
+
+// --- request / reply -------------------------------------------------------------------
+
+define pub struct CounterReply as
+  int value;
+  ids.Revision revision;
+  bool replayed;
+end
+
+define pub enum CounterFailure as
+  Rejected(Rejection)
+  Storage(storage.StorageError)
+  Fenced(ids.Epoch)
+  NotReady
+end
+
+// Requests are data only; the runtime binds the reply slot to the admitted mail.
+define pub class CounterRequest implements actors.UnaryRequest<Result<CounterReply, CounterFailure>> as
+  const ids.OperationId operation;
+  const CounterCommand command;
+end
+
+// Stable request digest: a retried op id must carry the IDENTICAL request.
+mtd (self: CounterRequest) request_digest() -> string {
+  ^ match<string> self.command over
+    on CounterCommand.Read -> "counter.read.v1",
+    on CounterCommand.Increment(delta) -> "counter.increment.v1|${delta}"
+  end;
+}
+
+// --- the durable object ---------------------------------------------------------------
+// `serial`: at most one live receive across suspension (spec/05), which is the
+// Durable Objects non-reentrant turn. `durable`: the runtime supplies storage
+// (language/actor-persistence-v1.md). State is sealed: every read and write goes
+// through handle_state(critical-read|critical-write ...) — direct `self.count`
+// is a compile error even inside receive (decisions/2026-12-22-actor-hop-fences).
+
+define pub serial durable actor Counter receives CounterRequest emits CounterEvent as
+  init {
+    ids.DurableObjectId id;
+    ids.Epoch epoch;
+    storage.EventJournal<int, i64, Bytes> journal;
+  }
+
+  state {
+    let ids.DurableObjectId id;
+    let ids.Epoch epoch;
+    let storage.EventJournal<int, i64, Bytes> journal;
+    let int count: 0;
+    let ids.Revision revision: ids.Revision(0);
+    let string head: "";
+    let bool ready: false;
+  }
+
+  // Recovery: verified snapshot (if any) + bounded, chain-verified suffix,
+  // folded through the SAME reducer. A partial replay never publishes ready.
+  susp on_start() -> void using state.write {
+    // init {} values are affine: taken exactly once, then owned by state.
+    val startup = self.take_init();
+    val (base, base_rev, base_head) = match<(int, ids.Revision, string)> await startup.journal.latest_snapshot(startup.id) over
+      on Ok(Some(snapshot)) -> (snapshot.state, snapshot.at, snapshot.at_digest),
+      on Ok(None) -> (0, ids.Revision(0), storage.genesis_digest(startup.id)),
+      on Err(error) -> { raise! new RecoveryFailed(error); }
+    end;
+    let mut count = base;
+    let mut revision = base_rev;
+    let mut head = base_head;
+    using telemetry.span("durable.counter.recover") as span {
+      with timeout(5s) {
+        loop {
+          val page = (await startup.journal.suffix(startup.id, revision, 64)).or_raise();
+          if page.is_empty() do break; fi
+          set head <- storage.verify_chain(startup.id, head, page).or_raise();
+          set count <- replay(count, page.iter()
+            .map(|envelope| -> CounterEvent.Incremented(envelope.payload.to_int()))
+            .collect(max_items = 64)).or_raise();
+          set revision <- page.last().sequence;
+        }
+      }
+      span.set_attribute("durable.revision", revision.value);
+    }
+    self.handle_state(critical-write |mut s| -> {
+      s.id = startup.id;
+      s.epoch = startup.epoch;
+      s.journal = take! startup.journal;
+      s.count = count;
+      s.revision = revision;
+      s.head = head;
+      s.ready = true;
+    });
+  }
+
+  susp receive(ActorMail<CounterRequest> mail) -> void using state.read, state.write {
+    val request = mail.value;
+    // Copy scalars and an independently owned journal capability out of the
+    // guard; no state loan may cross the awaits below (2026-12-22 suspension).
+    val (ready, committed, revision, id, epoch, journal) = self.handle_state(critical-read |s| ->
+      (s.ready, s.count, s.revision, s.id, s.epoch, s.journal.clone_ref()));
+    guard ready {
+      mail.respond_with(Err(CounterFailure.NotReady)).or_throw();
+      return;
+    }
+
+    // 1. Dedupe: an identical retry returns the ORIGINAL reply, appending nothing.
+    do match<void> await journal.receipt(id, request.operation) over
+      on Ok(Some(prior)) when prior.request_digest eq request.request_digest() -> {
+        // The receipt's reply is the value committed by the ORIGINAL turn.
+        mail.respond_with(Ok(CounterReply(value: prior.reply.to_int(), revision: prior.last_sequence, replayed: true))).or_throw();
+        return;
+      }
+      on Ok(Some(_)) -> {
+        mail.respond_with(Err(CounterFailure.Storage(storage.StorageError.ReplayMismatch(request.operation)))).or_throw();
+        return;
+      }
+      on Ok(None) -> {}
+      on Err(error) -> {
+        mail.respond_with(Err(CounterFailure.Storage(error))).or_throw();
+        return;
+      }
+    end
+
+    // 2. Decide (pure).
+    val events = match<List<CounterEvent>> decide(committed, request.command) over
+      on Ok(list) -> list,
+      on Err(rejection) -> {
+        mail.respond_with(Err(CounterFailure.Rejected(rejection))).or_throw();
+        return;
+      }
+    end;
+    val next = replay(committed, events).or_throw();
+
+    // 3. Append: events + receipt + outbox commit atomically, or nothing does.
+    if !events.is_empty() do
+      val batch = storage.AppendBatch(
+        stream: id,
+        writer_epoch: epoch,
+        expected: revision,
+        operation: request.operation,
+        request_digest: request.request_digest(),
+        events: events.iter().map(|CounterEvent.Incremented(delta)| -> delta.to_i64()).collect(max_items = 1),
+        outbox: milestones(committed, next),
+        reply: Bytes.from_i64_be(next)
+      );
+      do match<void> await journal.append(batch) over
+        on Ok(receipt) -> {
+          // 4. Apply the committed events through the same reducer.
+          self.handle_state(critical-write |mut s| -> {
+            s.count = next;
+            s.revision = receipt.last_sequence;
+          });
+          for event in events do emit(event); done
+          mail.respond_with(Ok(CounterReply(value: next, revision: receipt.last_sequence, replayed: false))).or_throw();
+        }
+        on Err(storage.StorageError.StaleEpoch(_, current)) -> {
+          // A newer owner exists: stop serving this incarnation (fenced).
+          mail.respond_with(Err(CounterFailure.Fenced(current))).or_throw();
+          terminate! self;   // language/actor-lifecycle-bang-v1.md
+        }
+        on Err(error) -> {
+          mail.respond_with(Err(CounterFailure.Storage(error))).or_throw();
+        }
+      end
+    else
+      mail.respond_with(Ok(CounterReply(value: committed, revision: revision, replayed: false))).or_throw();
+    fi
+  }
+end
+
+define pub class RecoveryFailed extends Error as
+  pub final storage.StorageError cause;
+  constructor(storage.StorageError cause) {
+    super("durable counter recovery failed");
+    self.cause = cause;
+  }
+end

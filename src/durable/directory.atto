@@ -1,0 +1,329 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Virtual-actor directory: automatic named activation, fenced epochs, exclusive
+// turns, durable alarms and idle passivation — the Atto counterpart of
+// native/include/ores/durable/counter_directory.hpp.
+//
+// Constructs: `define supervisor` with on_start/on_panic and restart policies
+// (spec/13-supervisor-hierarchies.md), `spawn ... with { schedule resources
+// init }` (language/actor-spawn-options-v1.md), `VirtualActor.get<T>`
+// (spec/20-virtual-actors-directory-inspection.md), stateful select arm
+// policies once/ready<rl,per>/when<any>/case (language/select-arm-policies-v1.md),
+// `unless` (spec/ifnot-unless.md), lifecycle bangs
+// hibernate!/checkpoint! (language/actor-lifecycle-bang-v1.md), typed pub/sub
+// topics (language/actor-pubsub-v1.md), `?=`-chained `maybe ... else`
+// (language/maybe-else-defer-v1.md), timers (language/timers-and-sleep-v1.md).
+//
+// No synchronous ActorRef method calls anywhere: only send / request messages
+// cross an actor boundary (decisions/2026-12-22-actor-hop-fences rule 4).
+
+import actors from std.actors;
+import time from std.time;
+import sqlite from std.db.sqlite;
+import stdio from std.io;
+import ids from +src/durable/ids;
+import storage from +src/durable/storage;
+import counter from +src/durable/counter;
+import lock_queue from +src/durable/lock_queue;
+
+define pub const IDLE_AFTER: Duration = 30s;
+define pub const MAX_ACTIVE: int = 256;
+
+// --- directory messages -------------------------------------------------------------
+
+define pub class Route implements actors.UnaryRequest<Result<counter.CounterReply, counter.CounterFailure>> as
+  const ids.DurableObjectId target;
+  const counter.CounterRequest request;
+end
+
+define pub class SetAlarm implements actors.UnaryRequest<Result<AlarmId, storage.StorageError>> as
+  const ids.DurableObjectId target;
+  const Instant deadline;
+  const ids.OperationId idempotency_key;
+end
+
+define pub newtype AlarmId(string);
+
+define pub struct PassivateIdle as
+  Duration older_than;
+end
+
+define pub enum Shutdown as
+  Drain
+  Abort(string)
+end
+
+define pub struct Activation as
+  ActorRef<counter.Counter> ref;
+  ids.Epoch epoch;
+  Instant last_turn;
+end
+
+// --- supervisor ------------------------------------------------------------------------
+
+define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle as
+  init {
+    string database_path;
+    ids.TenantId tenant;
+    ids.IsolateGeneration generation;
+  }
+
+  state {
+    let sqlite.SerialService db;
+    let ids.TenantId tenant;
+    let Map<string, Activation> active: {};
+    let lock_queue.TenantLockQueues queues;
+    let u64 next_epoch: 1;
+  }
+
+  susp on_start() -> void using state.write {
+    val startup = self.take_init();
+    val db = await sqlite.SerialService.open(startup.database_path, wal = true, synchronous = #full);
+    self.handle_state(critical-write |mut s| -> {
+      s.db = take! db;
+      s.tenant = startup.tenant;
+      s.queues = new lock_queue.TenantLockQueues(startup.tenant, startup.generation);
+    });
+    await self.spawn_actor(AlarmPump(), restart: #permanent);
+    await self.spawn_actor(IdleReaper(), restart: #transient);
+  }
+
+  // A crashed object is restarted with a FRESH epoch; the old incarnation's
+  // writes are fenced by the journal's epoch CAS, not by trust.
+  susp on_panic(Failure f) -> void using state.write {
+    val digest = f.child_name();
+    self.handle_state(critical-write |mut s| -> { s.active.remove(digest); });
+    await self.restart(f.child);
+  }
+
+  susp receive(ActorMail<Route | SetAlarm | PassivateIdle> mail) -> void using state.read, state.write {
+    do match<void> mail.value over
+      is Route as route -> {
+        val result = await self.route(route.target, route.request);
+        mail.respond_with(result).or_throw();
+      }
+      is SetAlarm as alarm -> {
+        mail.respond_with(await self.set_alarm(alarm)).or_throw();
+      }
+      is PassivateIdle as sweep -> {
+        await self.passivate_idle(sweep.older_than);
+      }
+    end
+  }
+
+  private susp fnc route(ids.DurableObjectId target, counter.CounterRequest request)
+    -> Result<counter.CounterReply, counter.CounterFailure> using state.read, state.write {
+    // Tenant is authenticated upstream; a foreign-tenant id never activates.
+    val tenant = self.handle_state(critical-read |s| -> s.tenant);
+    guard target.same_tenant(tenant) {
+      return Err(counter.CounterFailure.NotReady);
+    }
+    val activation = await self.activate(target);
+    val reply = await activation.ref.request(request);
+    self.handle_state(critical-write |mut s| -> {
+      s.active.upsert(target.digest => activation with {last_turn: time.now()});
+    });
+    ^ reply;
+  }
+
+  // Automatic named activation. Exactly one live incarnation per object in
+  // this directory; each activation installs a strictly newer epoch first.
+  private susp fnc activate(ids.DurableObjectId target) -> Activation using state.read, state.write {
+    val existing = self.handle_state(critical-read |s| -> s.active.get(target.digest));
+    ^ maybe
+      Some(found) ?= existing;
+      found
+    else
+      None -> {
+        val (db, epoch_value, count) = self.handle_state(critical-write |mut s| -> {
+          val e = s.next_epoch;
+          s.next_epoch += 1;
+          (s.db.clone_ref(), e, s.active.length)
+        });
+        unless count lt MAX_ACTIVE {
+          await self.passivate_oldest();
+        }
+        val journal = new storage.SqliteEventJournal(take! db);
+        val epoch = (await journal.install_epoch(target, ids.Epoch(epoch_value))).or_raise();
+        val ref = await spawn counter.Counter() with {
+          schedule {
+            max_parallelism = 1;          // exclusive turns
+            affinity = sticky;
+          }
+          resources {
+            heap_size = 4 * 1024 * 1024;
+            mailbox_capacity = 64;
+          }
+          init {
+            id = target;
+            epoch = epoch;
+            journal = take! journal;
+          }
+        };
+        val fresh = Activation(ref: ref, epoch: epoch, last_turn: time.now());
+        self.handle_state(critical-write |mut s| -> { s.active.upsert(target.digest => fresh); });
+        fresh
+      };
+    end;
+  }
+
+  private susp fnc passivate_oldest() -> void using state.write {
+    val victim = self.handle_state(critical-write |mut s| -> {
+      val oldest = s.active.entries().min_by(|entry| -> entry.value.last_turn);
+      oldest.map(|entry| -> s.active.remove(entry.key)).flatten()
+    });
+    // hibernate! waits for the in-flight turn to retire; state is durable,
+    // so passivation never loses a committed write.
+    do match<void> victim over
+      on Some(activation) -> { hibernate! activation.ref; }
+      on None -> {}
+    end
+  }
+
+  private susp fnc passivate_idle(Duration older_than) -> void using state.write {
+    val cutoff = time.now() - older_than;
+    val idle = self.handle_state(critical-write |mut s| -> {
+      val stale = s.active.entries()
+        .filter(|entry| -> entry.value.last_turn lt cutoff)
+        .map(|entry| -> entry.key)
+        .collect(max_items = MAX_ACTIVE);
+      stale.iter().filter_map(|key| -> s.active.remove(key)).collect(max_items = MAX_ACTIVE)
+    });
+    for activation in idle do
+      hibernate! activation.ref;
+    done
+  }
+
+  private susp fnc set_alarm(SetAlarm alarm) -> Result<AlarmId, storage.StorageError> using state.read {
+    val db = self.handle_state(critical-read |s| -> s.db.clone_ref());
+    using await db.begin_immediate() as tx {
+      await tx.execute(
+        sql<storage.DurableJournalDb>"INSERT INTO alarms(tenant, space, object_id, name, due_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+        [alarm.target.tenant.value, alarm.target.object_namespace.value, alarm.target.name.value,
+         alarm.idempotency_key.value, alarm.deadline.epoch_millis()]
+      );
+      await tx.commit();
+    }
+    ^ Ok(AlarmId(alarm.idempotency_key.value));
+  }
+end
+
+// --- alarm pump --------------------------------------------------------------------------
+// Persisted alarms, monotonic scheduling, wall-clock normalization at recovery.
+// One fused select loop: shutdown is handled exactly once, due alarms are rate
+// limited so a recovery backlog cannot starve live traffic, and a pause or the
+// next due time — whichever comes first — wakes the pump.
+
+define actor AlarmPump receives Shutdown as
+  state {
+    let Channel<Shutdown> control: Channel<Shutdown>.bounded(1);
+    let Channel<AlarmId> due: Channel<AlarmId>.bounded(32);
+  }
+
+  susp on_start() -> void using state.read {
+    val (control, due) = self.handle_state(critical-read |s| -> (s.control.clone_ref(), s.due.clone_ref()));
+    do nb task { await scan_due_alarms(due); };
+    loop {
+      await select<void> {
+        once control >> val reason -> {
+          stop_pump(reason);
+          return;
+        }
+        ready<rl=100, per=1s, burst=20> due >> val alarm -> {
+          await fire(alarm);
+        }
+        case time.after(1s) >> val _ -> {
+          // idle tick; the scanner refills `due`
+        }
+      }
+    }
+  }
+
+  susp receive(ActorMail<Shutdown> mail) -> void using state.read {
+    val control = self.handle_state(critical-read |s| -> s.control.clone_ref());
+    control << mail.value;
+  }
+end
+
+susp fnc scan_due_alarms(Channel<AlarmId> due) -> void {
+  loop {
+    // Wall clock only for normalization; ordering uses the monotonic clock.
+    val now = time.wall_now().epoch_millis();
+    for alarm in await load_due(now, limit = 32) do
+      due << alarm;          // suspends when full: structural backpressure
+    done
+    await time.sleep(250ms);
+  }
+}
+
+susp fnc load_due(i64 now_ms, int limit) -> List<AlarmId> {
+  // Provided by the host storage capability; target signature only.
+  ^ await actors.host<AlarmIndex>().due_before(now_ms, limit: limit);
+}
+
+susp fnc fire(AlarmId alarm) -> void {
+  // Delivery is at least once: the alarm row is deleted only in the same
+  // transaction as the object's alarm-handled receipt.
+  await actors.host<AlarmIndex>().dispatch(alarm);
+}
+
+fnc stop_pump(Shutdown reason) -> void {
+  do match<void> reason over
+    on Shutdown.Drain -> {}
+    on Shutdown.Abort(why) -> { telemetry_note("alarm pump aborted: " + why); }
+  end
+}
+
+fnc telemetry_note(string message) -> void {
+  stdio.err << message;
+}
+
+define pub interface AlarmIndex as
+  susp fnc due_before(i64 now_ms, int limit) -> List<AlarmId>;
+  susp fnc dispatch(AlarmId alarm) -> void;
+end
+
+// --- idle reaper -------------------------------------------------------------------------
+// Ticks at half the idle horizon and asks the directory to passivate. It owns
+// no object state, so a crash here is #transient and loses nothing.
+
+define actor IdleReaper as
+  susp on_start() -> void {
+    loop {
+      await time.sleep(IDLE_AFTER / 2);
+      actors.parent().send(PassivateIdle(older_than: IDLE_AFTER));
+    }
+  }
+end
+
+// --- public stub -----------------------------------------------------------------------
+// The DurableStub<T> surface from spec/PUBLIC_API_V1.md, as a thin typed client.
+
+define pub class DurableStub as
+  private ActorRef<DurableDirectory> directory;
+  pub final ids.DurableObjectId id;
+
+  constructor(ActorRef<DurableDirectory> directory, ids.DurableObjectId id) {
+    self.directory = directory;
+    self.id = id;
+  }
+
+  pub susp fnc send(counter.CounterCommand command, ids.OperationId idempotency_key)
+    -> Result<counter.CounterReply, counter.CounterFailure> {
+    val request = counter.CounterRequest(operation: idempotency_key, :command);
+    ^ await self.directory.request(Route(target: self.id, :request));
+  }
+
+  pub susp fnc increment(int delta, ids.OperationId idempotency_key) -> Result<int, counter.CounterFailure> {
+    ^ (await self.send(counter.CounterCommand.Increment(delta), idempotency_key)).map(|reply| -> reply.value);
+  }
+
+  pub susp fnc read(ids.OperationId idempotency_key) -> Result<int, counter.CounterFailure> {
+    ^ (await self.send(counter.CounterCommand.Read, idempotency_key)).map(|reply| -> reply.value);
+  }
+end
+
+// The virtual-actor spelling of the same lookup: activation is implicit and
+// the directory above is the runtime's implementation of it.
+pub susp fnc counter_by_name(string object_namespace, string key) -> ActorRef<counter.Counter> {
+  ^ VirtualActor.get<counter.Counter>(namespace: object_namespace, key: key);
+}

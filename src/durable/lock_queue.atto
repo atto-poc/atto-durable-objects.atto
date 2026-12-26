@@ -1,0 +1,263 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Tenant-scoped bounded FIFO lock queues: contracts/v1/durable-objects/DURABLE_QUEUE_V1.md
+// and the six cases in queue-v1.json, expressed in Atto instead of C++.
+//
+// Constructs: `define state container` with sealed handle_state
+// (spec/state-containers-and-virtual-actors.md), resource typestate
+// `Ticket<Waiting>` -> `Ticket<Claimed>` with affine `take!`
+// (language/resource-typestate-v1.md), protocol typestate for the tenant
+// lifecycle (language/actor-protocol-typestate-v1.md), class `invariant`
+// (language/design-by-contract-v1.md), Entry/Map literals and mutation
+// (language/inline-collection-literals-v1.md), `with` copy-update
+// (language/with-copy-update-v1.md), head/tail list patterns (spec/27 §2).
+
+import collections from std.collections;
+import ids from +src/durable/ids;
+
+// --- limits ---------------------------------------------------------------------
+// Admission is transactional: a failed enqueue charges no slot, no bytes, no
+// sequence number (bounded-admission / failed-admission-does-not-charge).
+
+define pub struct QueueLimits as
+  int max_live_locks;
+  int max_entries;
+  int max_depth_per_lock;
+  int max_payload_bytes;
+end
+
+define pub const DEFAULT_LIMITS: QueueLimits = QueueLimits(
+  max_live_locks: 1024,
+  max_entries: 4096,
+  max_depth_per_lock: 64,
+  max_payload_bytes: 16 * 1024 * 1024
+);
+
+// --- typestate ----------------------------------------------------------------------
+
+// Zero-field nominal state indices for Ticket<State>; erased at the ABI.
+define pub struct Waiting as end
+define pub struct Claimed as end
+
+// A ticket is issuer-bound: generation + lock + unique sequence + operation +
+// actor incarnation. No public constructor: a guest can never manufacture one.
+define pub final class Ticket<State> as
+  pub final ids.IsolateGeneration generation;
+  pub final ids.LockId lock;
+  pub final u64 sequence;
+  pub final ids.OperationId operation;
+  pub final ids.ExecutionKey actor;
+  pub final int payload_bytes;
+
+  private constructor(
+    ids.IsolateGeneration generation, ids.LockId lock, u64 sequence,
+    ids.OperationId operation, ids.ExecutionKey actor, int payload_bytes
+  ) {
+    self.generation = generation;
+    self.lock = lock;
+    self.sequence = sequence;
+    self.operation = operation;
+    self.actor = actor;
+    self.payload_bytes = payload_bytes;
+  }
+end
+
+// What a FIFO actually stores: a non-owning receipt, so the caller keeps the
+// affine Ticket and the queue can never hand out a second copy of it.
+define pub struct QueuedEntry as
+  u64 sequence;
+  u64 actor_id;
+end
+
+define pub enum QueueError as
+  NotRunning
+  EntryLimit
+  ByteLimit
+  LockLimit
+  DepthLimit
+  DuplicatePending(ids.OperationId)
+  ForeignOrStale
+  NotHead
+  ActorBusy             // the same actor already holds a claim behind another lock
+  ClaimedNotCancelable
+  NotDrained(int)
+end
+
+// Tenant lifecycle as protocol typestate: shutdown is a one-way trip.
+define pub protocol TenantQueueProtocol as
+  initial Running
+  state Running as
+    on Enqueue -> Running
+    on Claim -> Running
+    on Finish -> Running
+    on BeginShutdown -> Quiescing
+  end
+  state Quiescing as
+    on Finish -> Quiescing         // finish-after-quiescence is permitted
+    on Cancel -> Quiescing
+    on Destroy -> Destroyed        // only when fully drained
+  end
+  terminal state Destroyed
+end
+
+// --- the registry ----------------------------------------------------------------------
+
+define pub state container TenantLockQueues implements TenantQueueProtocol as
+  state {
+    let ids.TenantId tenant;
+    let ids.IsolateGeneration generation;
+    let QueueLimits limits;
+    let Map<ids.LockId, collections.Deque<QueuedEntry>> queues: {};
+    let Map<u64, ids.LockId> claimed_by_actor: {};   // actor_id -> lock it holds
+    let Set<ids.OperationId> pending_ops: Set.empty();
+    let u64 next_sequence: 1;
+    let u64 next_lock: 1;
+    let int entries: 0;
+    let int bytes: 0;
+    let bool running: true;
+  }
+
+  invariant handle_state(critical-read |s| ->
+    s.entries gte 0 and s.entries lte s.limits.max_entries
+    and s.bytes gte 0 and s.bytes lte s.limits.max_payload_bytes
+    and s.queues.length lte s.limits.max_live_locks);
+
+  constructor(ids.TenantId tenant, ids.IsolateGeneration generation, QueueLimits limits?) {
+    // `limits?` is an omittable formal; omission takes the checked default.
+    self.handle_state(critical-write |mut s| -> {
+      s.tenant = tenant;
+      s.generation = generation;
+      s.limits = limits ?? DEFAULT_LIMITS;
+    });
+  }
+
+  // Only the registry mints LockIds (PUBLIC_API_V1 rule 8).
+  pub fnc assign_lock(using ids.TenantAuthority authority) -> Result<ids.LockId, QueueError> {
+    ^ handle_state(critical-write |mut s| -> {
+      guard s.running { return Err(QueueError.NotRunning); }
+      guard s.queues.length lt s.limits.max_live_locks { return Err(QueueError.LockLimit); }
+      val lock = ids.LockId(s.next_lock);
+      s.next_lock += 1;
+      s.queues.upsert(lock => collections.Deque.empty());
+      Ok(lock)
+    });
+  }
+
+  pub fnc enqueue(
+    ids.LockId lock,
+    ids.OperationId operation,
+    ids.ExecutionKey actor,
+    int payload_bytes
+  ) -> Result<Ticket<Waiting>, QueueError> {
+    ^ handle_state(critical-write |mut s| -> {
+      // Check EVERY limit before charging anything.
+      guard s.running { return Err(QueueError.NotRunning); }
+      guard actor.tenant eq s.tenant and !actor.is_stale_against(s.generation) {
+        return Err(QueueError.ForeignOrStale);
+      }
+      val queue = s.queues.get(lock).ok_or(QueueError.ForeignOrStale)?;
+      guard !s.pending_ops.contains(operation) { return Err(QueueError.DuplicatePending(operation)); }
+      guard s.entries + 1 lte s.limits.max_entries { return Err(QueueError.EntryLimit); }
+      guard s.bytes + payload_bytes lte s.limits.max_payload_bytes { return Err(QueueError.ByteLimit); }
+      guard queue.length + 1 lte s.limits.max_depth_per_lock { return Err(QueueError.DepthLimit); }
+      // Commit point: charge entries, bytes and sequence together.
+      val ticket = new Ticket<Waiting>(s.generation, lock, s.next_sequence, operation, actor, payload_bytes);
+      s.next_sequence += 1;
+      s.entries += 1;
+      s.bytes += payload_bytes;
+      s.pending_ops.insert(operation);
+      queue.push_back(QueuedEntry(sequence: ticket.sequence, actor_id: ticket.actor.actor_id));
+      Ok(ticket)
+    });
+  }
+
+  // Only the exact FIFO head may claim; an actor may hold at most one claim
+  // across ALL locks (actor-nonreentrant-across-locks).
+  pub fnc claim(take! Ticket<Waiting> ticket) -> Result<Ticket<Claimed>, (Ticket<Waiting>, QueueError)> {
+    ^ handle_state(critical-write |mut s| -> {
+      guard s.running { return Err((take! ticket, QueueError.NotRunning)); }
+      guard ticket.generation eq s.generation { return Err((take! ticket, QueueError.ForeignOrStale)); }
+      val queue = s.queues.get(ticket.lock);
+      val is_head = match<bool> queue over
+        on Some(q) -> q.front().map(|head| -> head.sequence eq ticket.sequence).unwrap_or(false),
+        on None -> false
+      end;
+      guard is_head { return Err((take! ticket, QueueError.NotHead)); }
+      guard !s.claimed_by_actor.contains_key(ticket.actor.actor_id) {
+        return Err((take! ticket, QueueError.ActorBusy));   // defers; caller retries on wake
+      }
+      s.claimed_by_actor.upsert(ticket.actor.actor_id => ticket.lock);
+      Ok(ticket.transition<Claimed>())
+    });
+  }
+
+  // Called only after the turn's callback, I/O and continuation physically
+  // retired. Returns the next head for the SCHEDULER; never runs it inline.
+  pub fnc finish(take! Ticket<Claimed> ticket) -> Result<Option<u64>, QueueError> {
+    ^ handle_state(critical-write |mut s| -> {
+      guard ticket.generation eq s.generation { return Err(QueueError.ForeignOrStale); }
+      val queue = s.queues.get(ticket.lock).ok_or(QueueError.ForeignOrStale)?;
+      val head = queue.pop_front().ok_or(QueueError.NotHead)?;
+      guard head.sequence eq ticket.sequence { return Err(QueueError.NotHead); }
+      s.claimed_by_actor.remove(ticket.actor.actor_id);
+      s.pending_ops.remove(ticket.operation);
+      s.entries -= 1;
+      s.bytes -= ticket.payload_bytes;
+      drop! ticket;                          // replay-reject: the ticket no longer exists
+      Ok(queue.front().map(|next| -> next.sequence))
+    });
+  }
+
+  // Cancels an unstarted head or a waiter. A claimed head is not cancelable,
+  // which the TYPE already enforces: there is no cancel(Ticket<Claimed>).
+  pub fnc cancel(take! Ticket<Waiting> ticket) -> Result<void, QueueError> {
+    ^ handle_state(critical-write |mut s| -> {
+      guard ticket.generation eq s.generation { return Err(QueueError.ForeignOrStale); }
+      val queue = s.queues.get(ticket.lock).ok_or(QueueError.ForeignOrStale)?;
+      val removed = queue.remove_where(|entry| -> entry.sequence eq ticket.sequence);
+      guard removed { return Err(QueueError.ForeignOrStale); }
+      s.pending_ops.remove(ticket.operation);
+      s.entries -= 1;
+      s.bytes -= ticket.payload_bytes;
+      drop! ticket;
+      Ok(void)
+    });
+  }
+
+  pub fnc begin_shutdown() -> void {
+    handle_state(critical-write |mut s| -> { s.running = false; });
+  }
+
+  // Destroy requires empty queues AND zero claims (drain-required-before-destroy).
+  pub fnc destroy() -> Result<void, QueueError> {
+    ^ handle_state(critical-read |s| -> {
+      guard !s.running { return Err(QueueError.NotRunning); }
+      val outstanding = s.entries + s.claimed_by_actor.length;
+      guard outstanding eq 0 { return Err(QueueError.NotDrained(outstanding)); }
+      Ok(void)
+    });
+  }
+
+  pub fnc depth(ids.LockId lock) -> int {
+    ^ handle_state(critical-read |s| -> s.queues.get(lock).map(|q| -> q.length).unwrap_or(0));
+  }
+end
+
+// Recreating a tenant yields a fresh generation; every old ticket is stale.
+// `with` copy-update on an immutable limits value (language/with-copy-update-v1.md).
+pub fnc recreate(take! TenantLockQueues old, ids.TenantId tenant, ids.IsolateGeneration previous)
+  -> Result<TenantLockQueues, QueueError> {
+  old.begin_shutdown();
+  old.destroy()?;          // fails closed unless fully drained
+  drop! old;
+  val roomier = DEFAULT_LIMITS with {max_depth_per_lock: 128};
+  ^ Ok(new TenantLockQueues(tenant, ids.IsolateGeneration(previous.value + 1), limits: roomier));
+}
+
+// Fair wake order for many ready heads: rotate so no lock starves (the C++
+// CounterDirectory's ready-lane rotation). Head/tail list pattern.
+pub fnc rotate<T>(List<T> ready) -> List<T> {
+  ^ match<List<T>> ready over
+    on [] -> [],
+    on [head | tail] -> [...tail, head]
+  end;
+}
