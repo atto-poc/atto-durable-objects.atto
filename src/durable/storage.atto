@@ -193,14 +193,14 @@ define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
   private sqlite.SerialService db;
   private int max_batch;
 
-  constructor(take! sqlite.SerialService db, int max_batch) {
+  constructor(sqlite.SerialService db, int max_batch) {
     self.db = take! db;
     self.max_batch = max_batch;
   }
 
   // Overload by source-visible arity (spec/27-aot-overloads §1): the 1-ary form
   // defaults the batch limit. Not `overload`: there is no such keyword.
-  constructor(take! sqlite.SerialService db) {
+  constructor(sqlite.SerialService db) {
     self(take! db, 64);
   }
 
@@ -213,7 +213,7 @@ define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
       return Err(StorageError.QuotaExceeded("outbox rows exceed events"));
     }
     with timeout(2s) {
-      using await self.db.begin_immediate() as tx {
+      using await self.db.begin_immediate() as mut @tx {
         val head = await tx.query_one<(u64, u64, string)>(
           sql<DurableJournalDb>"SELECT epoch, revision, head FROM streams WHERE id = ?1",
           [batch.stream.digest]
@@ -273,7 +273,7 @@ define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
 
   pub susp fnc receipt(ids.DurableObjectId stream, ids.OperationId operation)
     -> Result<Option<CommandReceipt<Bytes>>, StorageError> {
-    using await self.db.begin_read() as tx {
+    using await self.db.begin_read() as mut @tx {
       ^ Ok(await self.receipt_in(tx, stream, operation));
     }
   }
@@ -306,7 +306,7 @@ define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
     guard max_events gte 1 and max_events lte self.max_batch {
       return Err(StorageError.QuotaExceeded("replay page"));
     }
-    using await self.db.begin_read() as tx {
+    using await self.db.begin_read() as mut @tx {
       val rows = await tx.query_all<(u64, u64, string, i64, string, string, int)>(
         sql<DurableJournalDb>"SELECT seq, epoch, op, delta, previous, digest, schema_version FROM events WHERE stream = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         [stream.digest, after.value, max_events]
@@ -327,7 +327,7 @@ define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
   }
 
   pub susp fnc install_epoch(ids.DurableObjectId stream, ids.Epoch epoch) -> Result<ids.Epoch, StorageError> {
-    using await self.db.begin_immediate() as tx {
+    using await self.db.begin_immediate() as mut @tx {
       val current = await tx.query_optional<u64>(
         sql<DurableJournalDb>"SELECT epoch FROM streams WHERE id = ?1", [stream.digest]);
       // Fencing token only: monotonic, never an ownership election.

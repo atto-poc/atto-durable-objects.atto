@@ -186,7 +186,7 @@ define pub serial durable actor Counter receives CounterRequest emits CounterEve
     let mut count = base;
     let mut revision = base_rev;
     let mut head = base_head;
-    using telemetry.span("durable.counter.recover") as span {
+    using telemetry.span("durable.counter.recover") as mut @span {
       with timeout(5s) {
         loop {
           val page = (await startup.journal.suffix(startup.id, revision, 64)).or_raise();
