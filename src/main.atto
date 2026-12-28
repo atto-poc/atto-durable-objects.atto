@@ -27,7 +27,7 @@ pub susp fnc main() -> int {
     on Ok(code) -> code,
     on Err(error) -> {
       stdio.err << "durable-objects: ${error.message}";
-      1
+      ^ 1
     }
   end;
 }
@@ -46,7 +46,7 @@ susp fnc serve() -> int {
   // incarnation reports TERMINATED (drop/cleanup ordering decision, rule 5).
   defer || -> { terminate! dir; };
 
-  using await net.listen_tcp("127.0.0.1", 18790, backlog = 64) as listener {
+  using await net.listen_tcp("127.0.0.1", 18790, backlog = 64) as mut @listener {
     stdio.out << "listening ${listener.port}";
     loop {
       val conn = await listener.accept();
@@ -58,11 +58,11 @@ susp fnc serve() -> int {
 }
 
 susp fnc handle_connection(
-  take! net.TcpStream conn,
+  net.TcpStream conn,
   ActorRef<directory.DurableDirectory> dir,
   using ids.TenantAuthority authority
 ) -> void {
-  using conn as stream {
+  using conn as mut @stream {
     loop {
       val Result<Option<Bytes>, IoError> next = (stream.frames(max_bytes = 4096) >>);
       val frame_bytes = match<Option<Bytes>> next over
@@ -72,7 +72,7 @@ susp fnc handle_connection(
       end;
       guard frame_bytes.is_some() { return; }
 
-      using telemetry.span("durable.frame") as span {
+      using telemetry.span("durable.frame") as mut @span {
         with timeout(2s) {
           val reply = match<string> wire.decode(frame_bytes.unwrap()) over
             on Ok(frame) -> await dispatch(frame, dir, using authority),

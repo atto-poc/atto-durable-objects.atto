@@ -137,7 +137,7 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
         val (db, epoch_value, count) = self.handle_state(critical-write |mut s| -> {
           val e = s.next_epoch;
           s.next_epoch += 1;
-          (s.db.clone_ref(), e, s.active.length)
+          ^ (s.db.clone_ref(), e, s.active.length)
         });
         unless count lt MAX_ACTIVE {
           await self.passivate_oldest();
@@ -161,7 +161,7 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
         };
         val fresh = Activation(ref: ref, epoch: epoch, last_turn: time.now());
         self.handle_state(critical-write |mut s| -> { s.active.upsert(target.digest => fresh); });
-        fresh
+        ^ fresh
       };
     end;
   }
@@ -169,7 +169,7 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
   private susp fnc passivate_oldest() -> void using state.write {
     val victim = self.handle_state(critical-write |mut s| -> {
       val oldest = s.active.entries().min_by(|entry| -> entry.value.last_turn);
-      oldest.map(|entry| -> s.active.remove(entry.key)).flatten()
+      ^ oldest.map(|entry| -> s.active.remove(entry.key)).flatten()
     });
     // hibernate! waits for the in-flight turn to retire; state is durable,
     // so passivation never loses a committed write.
@@ -186,7 +186,7 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
         .filter(|entry| -> entry.value.last_turn lt cutoff)
         .map(|entry| -> entry.key)
         .collect(max_items = MAX_ACTIVE);
-      stale.iter().filter_map(|key| -> s.active.remove(key)).collect(max_items = MAX_ACTIVE)
+      ^ stale.iter().filter_map(|key| -> s.active.remove(key)).collect(max_items = MAX_ACTIVE)
     });
     for activation in idle do
       hibernate! activation.ref;
@@ -195,7 +195,7 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
 
   private susp fnc set_alarm(SetAlarm alarm) -> Result<AlarmId, storage.StorageError> using state.read {
     val db = self.handle_state(critical-read |s| -> s.db.clone_ref());
-    using await db.begin_immediate() as tx {
+    using await db.begin_immediate() as mut @tx {
       await tx.execute(
         sql<storage.DurableJournalDb>"INSERT INTO alarms(tenant, space, object_id, name, due_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
         [alarm.target.tenant.value, alarm.target.object_namespace.value, alarm.target.name.value,

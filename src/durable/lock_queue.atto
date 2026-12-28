@@ -138,7 +138,7 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       val lock = ids.LockId(s.next_lock);
       s.next_lock += 1;
       s.queues.upsert(lock => collections.Deque.empty());
-      Ok(lock)
+      ^ Ok(lock)
     });
   }
 
@@ -166,13 +166,13 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       s.bytes += payload_bytes;
       s.pending_ops.insert(operation);
       queue.push_back(QueuedEntry(sequence: ticket.sequence, actor_id: ticket.actor.actor_id));
-      Ok(ticket)
+      ^ Ok(ticket)
     });
   }
 
   // Only the exact FIFO head may claim; an actor may hold at most one claim
   // across ALL locks (actor-nonreentrant-across-locks).
-  pub fnc claim(take! Ticket<Waiting> ticket) -> Result<Ticket<Claimed>, (Ticket<Waiting>, QueueError)> {
+  pub fnc claim(Ticket<Waiting> ticket) -> Result<Ticket<Claimed>, (Ticket<Waiting>, QueueError)> {
     ^ handle_state(critical-write |mut s| -> {
       guard s.running { return Err((take! ticket, QueueError.NotRunning)); }
       guard ticket.generation eq s.generation { return Err((take! ticket, QueueError.ForeignOrStale)); }
@@ -186,13 +186,13 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
         return Err((take! ticket, QueueError.ActorBusy));   // defers; caller retries on wake
       }
       s.claimed_by_actor.upsert(ticket.actor.actor_id => ticket.lock);
-      Ok(ticket.transition<Claimed>())
+      ^ Ok(ticket.transition<Claimed>())
     });
   }
 
   // Called only after the turn's callback, I/O and continuation physically
   // retired. Returns the next head for the SCHEDULER; never runs it inline.
-  pub fnc finish(take! Ticket<Claimed> ticket) -> Result<Option<u64>, QueueError> {
+  pub fnc finish(Ticket<Claimed> ticket) -> Result<Option<u64>, QueueError> {
     ^ handle_state(critical-write |mut s| -> {
       guard ticket.generation eq s.generation { return Err(QueueError.ForeignOrStale); }
       val queue = s.queues.get(ticket.lock).ok_or(QueueError.ForeignOrStale)?;
@@ -203,13 +203,13 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       s.entries -= 1;
       s.bytes -= ticket.payload_bytes;
       drop! ticket;                          // replay-reject: the ticket no longer exists
-      Ok(queue.front().map(|next| -> next.sequence))
+      ^ Ok(queue.front().map(|next| -> next.sequence))
     });
   }
 
   // Cancels an unstarted head or a waiter. A claimed head is not cancelable,
   // which the TYPE already enforces: there is no cancel(Ticket<Claimed>).
-  pub fnc cancel(take! Ticket<Waiting> ticket) -> Result<void, QueueError> {
+  pub fnc cancel(Ticket<Waiting> ticket) -> Result<void, QueueError> {
     ^ handle_state(critical-write |mut s| -> {
       guard ticket.generation eq s.generation { return Err(QueueError.ForeignOrStale); }
       val queue = s.queues.get(ticket.lock).ok_or(QueueError.ForeignOrStale)?;
@@ -219,7 +219,7 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       s.entries -= 1;
       s.bytes -= ticket.payload_bytes;
       drop! ticket;
-      Ok(void)
+      ^ Ok(void)
     });
   }
 
@@ -244,7 +244,7 @@ end
 
 // Recreating a tenant yields a fresh generation; every old ticket is stale.
 // `with` copy-update on an immutable limits value (language/with-copy-update-v1.md).
-pub fnc recreate(take! TenantLockQueues old, ids.TenantId tenant, ids.IsolateGeneration previous)
+pub fnc recreate(TenantLockQueues old, ids.TenantId tenant, ids.IsolateGeneration previous)
   -> Result<TenantLockQueues, QueueError> {
   old.begin_shutdown();
   old.destroy()?;          // fails closed unless fully drained

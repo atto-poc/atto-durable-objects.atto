@@ -1,0 +1,76 @@
+// TIP TARGET SOURCE — atto-spec main (2026-12-26). NOT compiler-verified.
+// Deployment contracts and operator tooling for durable objects:
+//   * a reusable contract every durable object type must satisfy;
+//   * a checked admin operation that declares the failure it raises;
+//   * a persistent (developer-hooked) actor for the alarm index, next to
+//     the runtime-managed `durable` Counter;
+//   * a debug macro for operator traces.
+//
+// Constructs exercised here (feature-coverage gate, atto-poc-conformance):
+// define contract, raises clauses, persistent actors, copy!!, expand!.
+
+import ids from +src/durable/ids;
+import storage from +src/durable/storage;
+
+// --- reusable contract ------------------------------------------------------------------
+// Immutable compile-time metadata, not an authority grant
+// (language/reusable-contracts-v1.md).
+define contract DurableObjectType as
+  guarantees [actor_state_isolated, writes_journaled_before_ack, epoch_fenced]
+  budget mailbox 64
+end
+
+// --- checked admin operation --------------------------------------------------------------
+
+define pub class EpochRegression extends Error as
+  pub final ids.Epoch presented;
+  constructor(ids.Epoch presented) {
+    super("epoch must move forward");
+    set self.presented <- presented;
+  }
+end
+
+// The signature says which failure may escape; callers must handle it or
+// declare it in turn (language/checked-throws-annotation-v1.md).
+pub fnc next_epoch(ids.Epoch current, ids.Epoch proposed) -> ids.Epoch raises(EpochRegression) {
+  if proposed.value lte current.value do
+    raise! new EpochRegression(proposed);
+  fi
+  ^ proposed;
+}
+
+// --- persistent actor: developer-supplied hooks ----------------------------------------------
+// `durable` means the runtime owns storage (see counter.atto); `persistent`
+// means the developer supplies load/save hooks (language/actor-persistence-
+// v1.md). The alarm index uses its own SQLite table, so it is persistent.
+
+define pub struct AlarmIndexState as
+  Map<string, i64> due_by_name;
+end
+
+define pub persistent actor AlarmIndexActor implements storage.ActorPersistence<AlarmIndexState> as
+  state {
+    let AlarmIndexState index: AlarmIndexState(due_by_name: {});
+    let Option<AlarmIndexState> last_saved: None;     // what the store last accepted
+  }
+
+  pub susp fnc load_state(ids.DurableObjectId stream) -> Result<Option<storage.Snapshot<AlarmIndexState>>, storage.StorageError> {
+    ^ Ok(None);              // the reference store keeps alarms in their own table
+  }
+
+  pub susp fnc save_state(storage.Snapshot<AlarmIndexState> snapshot) -> Result<ids.Revision, storage.StorageError> {
+    // Keep an independent deep copy of what was saved; the live index stays
+    // ours and keeps changing after the save.
+    val detached = copy!! snapshot.state;
+    self.handle_state(critical-write |mut s| -> { s.last_saved = Some(detached); });
+    ^ Ok(snapshot.at);
+  }
+end
+
+// --- operator trace ----------------------------------------------------------------------------
+// `expand!` runs the build-time `dbg` macro: it records the expression text
+// and value on the authorized diagnostic sink and yields the value
+// (language/macro-invocation-expand-bang-v1.md).
+pub fnc traced_epoch(ids.Epoch current, ids.Epoch proposed) -> ids.Epoch {
+  ^ expand! dbg(next_epoch(current, proposed));
+}
