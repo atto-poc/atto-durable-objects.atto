@@ -1,0 +1,118 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Gateway wire frames, decoded with typed binary patterns
+// (spec/27-aot-overloads-nested-and-binary-patterns.md §3 and §3.1).
+//
+// Frame v1 (all multi-byte fields big-endian, exact consumption — trailing
+// bytes are a non-match, never silently ignored):
+//
+//   magic      "ADO1"        bytes[65, 68, 79, 49 | frame]   (sequence pattern)
+//   version    u8            must be 1
+//   op         u8            1 = increment, 2 = read
+//   flags      bits[3]       bit 0: idempotent retry
+//   reserved   bits[5]       must be zero
+//   delta      u32be
+//   op_len     u8            operation id length
+//   operation  bytes[op_len]
+//   ns_len     u8
+//   ns         bytes[ns_len]
+//   name_len   u16be
+//   name       bytes[name_len]
+//
+// Every length is checked before any read; a truncated frame is a normal
+// unsuccessful match, never an out-of-bounds read or an actor panic.
+
+import text from std.text;
+import ids from +src/durable/ids;
+import counter from +src/durable/counter;
+
+define pub struct GatewayFrame as
+  counter.CounterCommand command;
+  ids.OperationId operation;
+  ids.NamespaceName object_namespace;
+  string object_name;
+  bool retry;
+end
+
+define pub enum FrameError as
+  BadMagic
+  Malformed
+  UnsupportedVersion(u8)
+  UnknownOp(u8)
+  ReservedBitsSet
+  InvalidUtf8(string)
+  BadComponent(string)
+end
+
+pub fnc decode(Bytes input) -> Result<GatewayFrame, FrameError> {
+  return match<Result<GatewayFrame, FrameError>> input over
+    on bytes[65, 68, 79, 49 | frame] -> decode_body(frame),
+    on _ -> Err(FrameError.BadMagic)
+  end;
+}
+
+fnc decode_body(ByteView frame) -> Result<GatewayFrame, FrameError> {
+  return match<Result<GatewayFrame, FrameError>> frame over
+    on packet {
+      version: u8,
+      op: u8,
+      flags: bits[3],
+      reserved: bits[5],
+      delta: u32be,
+      op_len: u8,
+      operation: bytes[op_len],
+      ns_len: u8,
+      ns: bytes[ns_len],
+      name_len: u16be,
+      name: bytes[name_len]
+    } when version eq 1 and reserved eq 0 -> {
+      val command = match<Result<counter.CounterCommand, FrameError>> op over
+        on 1 -> Ok(counter.CounterCommand.Increment(delta.to_int())),
+        on 2 when delta eq 0 -> Ok(counter.CounterCommand.Read),
+        on 2 -> Err(FrameError.Malformed),
+        on other -> Err(FrameError.UnknownOp(other))
+      end?;
+      // Owned conversion is explicit and checked; the ByteView never escapes.
+      val op_text = text.utf8(copy! operation).map_err(|_| -> FrameError.InvalidUtf8("operation"))?;
+      val ns_text = text.utf8(copy! ns).map_err(|_| -> FrameError.InvalidUtf8("namespace"))?;
+      val name_text = text.utf8(copy! name).map_err(|_| -> FrameError.InvalidUtf8("name"))?;
+      ^ Ok(GatewayFrame(
+        :command,
+        operation: ids.OperationId.try_from(op_text).map_err(|_| -> FrameError.BadComponent("operation"))?,
+        object_namespace: ids.NamespaceName.try_from(ns_text).map_err(|_| -> FrameError.BadComponent("namespace"))?,
+        object_name: name_text,
+        retry: (flags & 1) eq 1
+      ));
+    },
+    on packet { version: u8, ..rest } when version neq 1 -> Err(FrameError.UnsupportedVersion(version)),
+    on packet { version: u8, op: u8, flags: bits[3], reserved: bits[5], ..rest } when reserved neq 0 ->
+      Err(FrameError.ReservedBitsSet),
+    on _ -> Err(FrameError.Malformed)
+  end;
+}
+
+// Encoder side: a `Bytes.builder()` with explicit endianness on every write.
+// (Binary pattern *constructors* are a separate future admission, spec/27 §3.)
+pub fnc encode(GatewayFrame frame) -> Bytes {
+  val (op, delta) = match<(u8, u32)> frame.command over
+    on counter.CounterCommand.Increment(d) -> (1, d.to_u32()),
+    on counter.CounterCommand.Read -> (2, 0)
+  end;
+  val op_bytes = text.utf8_bytes(frame.operation.value);
+  val ns_bytes = text.utf8_bytes(frame.object_namespace.value);
+  val name_bytes = text.utf8_bytes(frame.object_name);
+  ^ Bytes.builder()
+    .bytes(Bytes.from_list([65, 68, 79, 49]))
+    .u8(1)
+    .u8(op)
+    // flags = 0b001 in the top 3 bits (MSB-first) -> 32; decimal only, the
+    // portable lexer has no 0x/0b literals (spec/27 §3.1).
+    .u8(if frame.retry then 32 else 0 fi)
+    .u32be(delta)
+    .u8(op_bytes.size.to_u8())
+    .bytes(op_bytes)
+    .u8(ns_bytes.size.to_u8())
+    .bytes(ns_bytes)
+    .u16be(name_bytes.size.to_u16())
+    .bytes(name_bytes)
+    .build();
+}

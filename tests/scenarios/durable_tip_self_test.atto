@@ -1,0 +1,190 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Self-test a backend harness must EXECUTE and require exit 0. Compiling it, or
+// re-implementing the algorithm on the host, is not a pass.
+//
+// Covers: the 12 legacy durable_counter vectors against the event-sourced
+// decide/apply/replay path; replay == incremental fold for every prefix; wire
+// encode/decode round trip and adversarial frames; the six queue-v1.json cases.
+//
+// Constructs: `import assert from std.assert` (language/standard-assert-module-v1.md),
+// brace-bar Record literals `{|...|}` (language/unit-tuple-record-v3.md),
+// `#[test]` attributes (language/unified-annotations-attributes-v1.md), *gen
+// generators, value-if, typed match arms, trap! (language/trap-result-v1.md).
+
+import assert from std.assert;
+import stdio from std.io;
+import counter from +src/durable/counter;
+import wire from +src/durable/wire;
+import ids from +src/durable/ids;
+import lock_queue from +src/durable/lock_queue;
+
+// --- 1. legacy vectors ------------------------------------------------------------------
+
+define const LEGACY_VECTORS: List<Record> = [
+  {|committed=0,          op=1, delta=1,          expect=1|},
+  {|committed=1,          op=1, delta=2,          expect=3|},
+  {|committed=3,          op=2, delta=0,          expect=3|},
+  {|committed=3,          op=2, delta=1,          expect=-1|},
+  {|committed=3,          op=9, delta=0,          expect=-1|},
+  {|committed=3,          op=1, delta=0,          expect=-1|},
+  {|committed=3,          op=1, delta=-1,         expect=-1|},
+  {|committed=999999999,  op=1, delta=1,          expect=1000000000|},
+  {|committed=1000000000, op=1, delta=1,          expect=-1|},
+  {|committed=-1,         op=1, delta=1,          expect=-1|},
+  {|committed=1000000001, op=2, delta=0,          expect=-1|},
+  {|committed=0,          op=1, delta=1000000001, expect=-1|}
+];
+
+#[test]
+fnc legacy_vectors() -> int {
+  for (index, v) in LEGACY_VECTORS.enumerate() do
+    val int got = counter.durable_counter_next(v.committed, v.op, v.delta);
+    if got neq v.expect do
+      stdio.err << "legacy vector ${index + 1}: got ${got}, want ${v.expect}";
+      ^ index + 1;
+    fi
+  done
+  ^ 0;
+}
+
+// --- 2. replay == incremental --------------------------------------------------------------
+
+fnc *gen deltas(int seed, int n): Generator<int> {
+  let mut x = seed;
+  for _ in 0..n do
+    set x <- (x * 1103515245 + 12345) % 2147483648;   // checked int arithmetic
+    yield 1 + x % 997;
+  done
+}
+
+#[test]
+fnc replay_matches_incremental() -> int {
+  let mut live = 0;
+  let mut events = List<counter.CounterEvent>.empty();
+  for delta in deltas(7, 200) do
+    val decided = counter.decide(live, counter.CounterCommand.Increment(delta)).unwrap();
+    set live <- counter.replay(live, decided).unwrap();
+    events.extend(decided);
+    // Snapshot at k, suffix k+1..n, must equal full replay at n.
+    val k = events.length / 2;
+    val from_snapshot = counter.replay(counter.replay(0, events.slice(0, k)).unwrap(), events.slice(k, events.length)).unwrap();
+    assert.equal(from_snapshot, live);
+    assert.equal(counter.replay(0, events).unwrap(), live);
+  done
+  // A corrupt snapshot fails closed, never folds.
+  assert.true(counter.replay(-5, []).is_err());
+  ^ 0;
+}
+
+// --- 3. wire ---------------------------------------------------------------------------------
+
+#[test]
+fnc wire_round_trip() -> int {
+  val frame = wire.GatewayFrame(
+    command: counter.CounterCommand.Increment(42),
+    operation: ids.OperationId("op-1"),
+    object_namespace: ids.NamespaceName("counters"),
+    object_name: "alpha",
+    retry: true
+  );
+  val decoded = wire.decode(wire.encode(frame)).unwrap();
+  assert.equal(decoded.operation.value, "op-1");
+  assert.equal(decoded.object_name, "alpha");
+  assert.true(decoded.retry);
+  assert.true(match<bool> decoded.command over
+    on counter.CounterCommand.Increment(42) : bool -> true,
+    on _ : bool -> false
+  end);
+
+  val good = wire.encode(frame);
+  // Truncation, trailing bytes, bad magic and reserved bits: all non-matches.
+  assert.true(wire.decode(good.slice(0, good.size - 1)).is_err());
+  assert.true(wire.decode(Bytes.concat(good, Bytes.from_list([0]))).is_err());
+  assert.true(wire.decode(Bytes.from_list([65, 68, 79, 50])).is_err());
+  val reserved = good.with_byte(6, good.get(6) | 1);
+  assert.true(match<bool> wire.decode(reserved) over
+    on Err(wire.FrameError.ReservedBitsSet) : bool -> true,
+    on _ : bool -> false
+  end);
+  ^ 0;
+}
+
+// --- 4. queue-v1.json ------------------------------------------------------------------------
+
+fnc actor_key(ids.TenantId tenant, u64 actor) -> ids.ExecutionKey {
+  ^ new ids.ExecutionKey(tenant, ids.IsolateGeneration(1), actor, 1);
+}
+
+#[test]
+fnc queue_cases(using ids.TenantAuthority authority) -> int {
+  val tenant = authority.subject();
+  val q = new lock_queue.TenantLockQueues(tenant, ids.IsolateGeneration(1));
+  val lock_a = q.assign_lock(using authority).unwrap();
+  val lock_b = q.assign_lock(using authority).unwrap();
+
+  // same-lock-fifo
+  val first = q.enqueue(lock_a, ids.OperationId("a1"), actor_key(tenant, 1), 10).unwrap();
+  val second = q.enqueue(lock_a, ids.OperationId("a2"), actor_key(tenant, 2), 10).unwrap();
+  val (second_back, not_head) = q.claim(take! second).unwrap_err();
+  assert.true(match<bool> not_head over on lock_queue.QueueError.NotHead -> true, on _ -> false end);
+  val claimed = q.claim(take! first).unwrap();
+  assert.equal(q.finish(take! claimed).unwrap(), Some(second_back.sequence));   // finish-wakes-successor
+
+  // actor-nonreentrant-across-locks: actor 2 holds lock_a, so its lock_b head defers.
+  val held = q.claim(take! second_back).unwrap();
+  val other = q.enqueue(lock_b, ids.OperationId("b1"), actor_key(tenant, 2), 10).unwrap();
+  val (other_back, busy) = q.claim(take! other).unwrap_err();
+  assert.true(match<bool> busy over on lock_queue.QueueError.ActorBusy -> true, on _ -> false end);
+  q.finish(take! held).unwrap();
+  val other_claimed = q.claim(take! other_back).unwrap();
+  q.finish(take! other_claimed).unwrap();
+
+  // tenant-generation-fencing: a stale isolate generation never enqueues.
+  val stale_actor = new ids.ExecutionKey(tenant, ids.IsolateGeneration(0), 9, 1);
+  assert.true(match<bool> q.enqueue(lock_a, ids.OperationId("stale"), stale_actor, 1) over
+    on Err(lock_queue.QueueError.ForeignOrStale) -> true,
+    on _ -> false
+  end);
+
+  // bounded-admission + failed-admission-does-not-charge
+  val tiny = new lock_queue.TenantLockQueues(tenant, ids.IsolateGeneration(1),
+    limits: lock_queue.DEFAULT_LIMITS with {max_payload_bytes: 16});
+  val tiny_lock = tiny.assign_lock(using authority).unwrap();
+  assert.true(tiny.enqueue(tiny_lock, ids.OperationId("big"), actor_key(tenant, 3), 17).is_err());
+  assert.equal(tiny.depth(tiny_lock), 0);
+  assert.true(tiny.enqueue(tiny_lock, ids.OperationId("fits"), actor_key(tenant, 3), 16).is_ok());
+
+  // cancellation: unstarted head and waiter cancel; claimed heads have no cancel at all.
+  val w1 = q.enqueue(lock_a, ids.OperationId("c1"), actor_key(tenant, 4), 1).unwrap();
+  val w2 = q.enqueue(lock_a, ids.OperationId("c2"), actor_key(tenant, 5), 1).unwrap();
+  q.cancel(take! w2).unwrap();
+  q.cancel(take! w1).unwrap();
+  assert.equal(q.depth(lock_a), 0);
+
+  // shutdown: deny new work, require drain before destroy.
+  val pending = q.enqueue(lock_b, ids.OperationId("s1"), actor_key(tenant, 6), 1).unwrap();
+  q.begin_shutdown();
+  assert.true(q.enqueue(lock_b, ids.OperationId("s2"), actor_key(tenant, 6), 1).is_err());
+  assert.true(q.destroy().is_err());
+  q.cancel(take! pending).unwrap();
+  assert.true(q.destroy().is_ok());
+  ^ 0;
+}
+
+pub fnc main(using ids.TenantAuthority authority) -> int {
+  val results = [
+    ("legacy_vectors", trap! legacy_vectors()),
+    ("replay_matches_incremental", trap! replay_matches_incremental()),
+    ("wire_round_trip", trap! wire_round_trip()),
+    ("queue_cases", trap! queue_cases(using authority))
+  ];
+  let mut failed = 0;
+  for (name, outcome) in results do
+    do match<void> outcome over
+      on Ok(0) -> { stdio.out << "PASS ${name}"; }
+      on Ok(code) -> { stdio.out << "FAIL ${name} (${code})"; set failed <- failed + 1; }
+      on Err(error) -> { stdio.out << "FAIL ${name}: ${error.message}"; set failed <- failed + 1; }
+    end
+  done
+  ^ if failed eq 0 then 0 else 1 fi;
+}
