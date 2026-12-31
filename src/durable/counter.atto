@@ -137,8 +137,8 @@ end
 
 // Requests are data only; the runtime binds the reply slot to the admitted mail.
 define pub class CounterRequest implements actors.UnaryRequest<Result<CounterReply, CounterFailure>> as
-  const ids.OperationId operation;
-  const CounterCommand command;
+  val ids.OperationId operation;
+  val CounterCommand command;
 end
 
 // Stable request digest: a retried op id must carry the IDENTICAL request.
@@ -201,13 +201,13 @@ define pub serial durable actor Counter receives CounterRequest emits CounterEve
       span.set_attribute("durable.revision", revision.value);
     }
     self.handle_state(critical-write |mut s| -> {
-      s.id = startup.id;
-      s.epoch = startup.epoch;
-      s.journal = take! startup.journal;
-      s.count = count;
-      s.revision = revision;
-      s.head = head;
-      s.ready = true;
+      set s.id <- startup.id;
+      set s.epoch <- startup.epoch;
+      set s.journal <- take! startup.journal;
+      set s.count <- count;
+      set s.revision <- revision;
+      set s.head <- head;
+      set s.ready <- true;
     });
   }
 
@@ -266,8 +266,8 @@ define pub serial durable actor Counter receives CounterRequest emits CounterEve
         on Ok(receipt) -> {
           // 4. Apply the committed events through the same reducer.
           self.handle_state(critical-write |mut s| -> {
-            s.count = next;
-            s.revision = receipt.last_sequence;
+            set s.count <- next;
+            set s.revision <- receipt.last_sequence;
           });
           for event in events do emit(event); done
           mail.respond_with(Ok(CounterReply(value: next, revision: receipt.last_sequence, replayed: false))).or_throw();
@@ -289,8 +289,7 @@ end
 
 define pub class RecoveryFailed extends Error as
   pub final storage.StorageError cause;
-  constructor(storage.StorageError cause) {
-    super("durable counter recovery failed");
-    self.cause = cause;
-  }
+  // No base-constructor call: an Error subclass is fields and `new`
+  // (language/return-first-and-begin-callables-v1.md).
+  constructor(storage.StorageError cause) { set self.cause <- cause; }
 end

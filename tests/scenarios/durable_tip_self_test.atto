@@ -111,8 +111,8 @@ fnc wire_round_trip() -> int {
 
 // --- 4. queue-v1.json ------------------------------------------------------------------------
 
-fnc actor_key(ids.TenantId tenant, u64 actor) -> ids.ExecutionKey {
-  ^ new ids.ExecutionKey(tenant, ids.IsolateGeneration(1), actor, 1);
+fnc actor_key(ids.TenantId tenant, u64 actor_id) -> ids.ExecutionKey {
+  ^ new ids.ExecutionKey(tenant, ids.IsolateGeneration(1), actor_id, 1);
 }
 
 #[test]

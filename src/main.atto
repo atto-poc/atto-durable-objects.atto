@@ -10,6 +10,8 @@
 // patterns (language/pipeline-control-subject-patterns-v1.md), checked template
 // strings, host permissions (language/host-permissions-v1.md).
 
+#![permissions(net.listen("127.0.0.1:18790"), fs.read_write("./data"))]
+
 import cli from std.cli;
 import net from std.net;
 import stdio from std.io;
@@ -18,8 +20,6 @@ import ids from +src/durable/ids;
 import counter from +src/durable/counter;
 import directory from +src/durable/directory;
 import wire from +src/durable/wire;
-
-#![permissions(net.listen("127.0.0.1:18790"), fs.read_write("./data"))]
 
 pub susp fnc main() -> int {
   val Result<int, Error> outcome = trap! await serve();
@@ -37,7 +37,7 @@ susp fnc serve() -> int {
   val authority = (await ids.TenantAuthority.from_host_admission(args.get_string("tenant"))).or_throw();
   val dir = await spawn directory.DurableDirectory() with {
     init {
-      database_path = args.get_string("db", default = "./data/durable.sqlite");
+      database_path = args.get_string("db", fallback = "./data/durable.sqlite");
       tenant = authority.subject();
       generation = ids.IsolateGeneration(1);
     }

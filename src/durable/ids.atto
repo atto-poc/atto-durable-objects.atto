@@ -54,10 +54,10 @@ define pub value class DurableObjectId as
   pub final string digest;
 
   constructor(TenantId tenant, NamespaceName object_namespace, ObjectName name) {
-    self.tenant = tenant;
-    self.object_namespace = object_namespace;
-    self.name = name;
-    self.digest = object_digest(tenant, object_namespace, name);
+    set self.tenant <- tenant;
+    set self.object_namespace <- object_namespace;
+    set self.name <- name;
+    set self.digest <- object_digest(tenant, object_namespace, name);
   }
 end
 
@@ -68,10 +68,10 @@ define pub value class ExecutionKey as
   pub final u64 actor_generation;
 
   constructor(TenantId tenant, IsolateGeneration isolate, u64 actor_id, u64 actor_generation) {
-    self.tenant = tenant;
-    self.isolate = isolate;
-    self.actor_id = actor_id;
-    self.actor_generation = actor_generation;
+    set self.tenant <- tenant;
+    set self.isolate <- isolate;
+    set self.actor_id <- actor_id;
+    set self.actor_generation <- actor_generation;
   }
 end
 

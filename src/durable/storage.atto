@@ -194,8 +194,8 @@ define pub class SqliteEventJournal implements EventJournal<int, i64, Bytes> as
   private int max_batch;
 
   constructor(sqlite.SerialService db, int max_batch) {
-    self.db = take! db;
-    self.max_batch = max_batch;
+    set self.db <- take! db;
+    set self.max_batch <- max_batch;
   }
 
   // Overload by source-visible arity (spec/27-aot-overloads §1): the 1-ary form

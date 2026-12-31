@@ -45,19 +45,19 @@ define pub final class Ticket<State> as
   pub final ids.LockId lock;
   pub final u64 sequence;
   pub final ids.OperationId operation;
-  pub final ids.ExecutionKey actor;
+  pub final ids.ExecutionKey holder;
   pub final int payload_bytes;
 
   private constructor(
     ids.IsolateGeneration generation, ids.LockId lock, u64 sequence,
-    ids.OperationId operation, ids.ExecutionKey actor, int payload_bytes
+    ids.OperationId operation, ids.ExecutionKey holder, int payload_bytes
   ) {
-    self.generation = generation;
-    self.lock = lock;
-    self.sequence = sequence;
-    self.operation = operation;
-    self.actor = actor;
-    self.payload_bytes = payload_bytes;
+    set self.generation <- generation;
+    set self.lock <- lock;
+    set self.sequence <- sequence;
+    set self.operation <- operation;
+    set self.holder <- holder;
+    set self.payload_bytes <- payload_bytes;
   }
 end
 
@@ -124,9 +124,9 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
   constructor(ids.TenantId tenant, ids.IsolateGeneration generation, QueueLimits limits?) {
     // `limits?` is an omittable formal; omission takes the checked default.
     self.handle_state(critical-write |mut s| -> {
-      s.tenant = tenant;
-      s.generation = generation;
-      s.limits = limits ?? DEFAULT_LIMITS;
+      set s.tenant <- tenant;
+      set s.generation <- generation;
+      set s.limits <- limits ?? DEFAULT_LIMITS;
     });
   }
 
@@ -136,7 +136,7 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       guard s.running { return Err(QueueError.NotRunning); }
       guard s.queues.length lt s.limits.max_live_locks { return Err(QueueError.LockLimit); }
       val lock = ids.LockId(s.next_lock);
-      s.next_lock += 1;
+      set s.next_lock += 1;
       s.queues.upsert(lock => collections.Deque.empty());
       ^ Ok(lock)
     });
@@ -145,13 +145,13 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
   pub fnc enqueue(
     ids.LockId lock,
     ids.OperationId operation,
-    ids.ExecutionKey actor,
+    ids.ExecutionKey holder,
     int payload_bytes
   ) -> Result<Ticket<Waiting>, QueueError> {
     ^ handle_state(critical-write |mut s| -> {
       // Check EVERY limit before charging anything.
       guard s.running { return Err(QueueError.NotRunning); }
-      guard actor.tenant eq s.tenant and !actor.is_stale_against(s.generation) {
+      guard holder.tenant eq s.tenant and !holder.is_stale_against(s.generation) {
         return Err(QueueError.ForeignOrStale);
       }
       val queue = s.queues.get(lock).ok_or(QueueError.ForeignOrStale)?;
@@ -160,12 +160,12 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       guard s.bytes + payload_bytes lte s.limits.max_payload_bytes { return Err(QueueError.ByteLimit); }
       guard queue.length + 1 lte s.limits.max_depth_per_lock { return Err(QueueError.DepthLimit); }
       // Commit point: charge entries, bytes and sequence together.
-      val ticket = new Ticket<Waiting>(s.generation, lock, s.next_sequence, operation, actor, payload_bytes);
-      s.next_sequence += 1;
-      s.entries += 1;
-      s.bytes += payload_bytes;
+      val ticket = new Ticket<Waiting>(s.generation, lock, s.next_sequence, operation, holder, payload_bytes);
+      set s.next_sequence += 1;
+      set s.entries += 1;
+      set s.bytes += payload_bytes;
       s.pending_ops.insert(operation);
-      queue.push_back(QueuedEntry(sequence: ticket.sequence, actor_id: ticket.actor.actor_id));
+      queue.push_back(QueuedEntry(sequence: ticket.sequence, actor_id: ticket.holder.actor_id));
       ^ Ok(ticket)
     });
   }
@@ -182,10 +182,10 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
         on None -> false
       end;
       guard is_head { return Err((take! ticket, QueueError.NotHead)); }
-      guard !s.claimed_by_actor.contains_key(ticket.actor.actor_id) {
+      guard !s.claimed_by_actor.contains_key(ticket.holder.actor_id) {
         return Err((take! ticket, QueueError.ActorBusy));   // defers; caller retries on wake
       }
-      s.claimed_by_actor.upsert(ticket.actor.actor_id => ticket.lock);
+      s.claimed_by_actor.upsert(ticket.holder.actor_id => ticket.lock);
       ^ Ok(ticket.transition<Claimed>())
     });
   }
@@ -198,10 +198,10 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       val queue = s.queues.get(ticket.lock).ok_or(QueueError.ForeignOrStale)?;
       val head = queue.pop_front().ok_or(QueueError.NotHead)?;
       guard head.sequence eq ticket.sequence { return Err(QueueError.NotHead); }
-      s.claimed_by_actor.remove(ticket.actor.actor_id);
+      s.claimed_by_actor.remove(ticket.holder.actor_id);
       s.pending_ops.remove(ticket.operation);
-      s.entries -= 1;
-      s.bytes -= ticket.payload_bytes;
+      set s.entries -= 1;
+      set s.bytes -= ticket.payload_bytes;
       drop! ticket;                          // replay-reject: the ticket no longer exists
       ^ Ok(queue.front().map(|next| -> next.sequence))
     });
@@ -216,15 +216,15 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
       val removed = queue.remove_where(|entry| -> entry.sequence eq ticket.sequence);
       guard removed { return Err(QueueError.ForeignOrStale); }
       s.pending_ops.remove(ticket.operation);
-      s.entries -= 1;
-      s.bytes -= ticket.payload_bytes;
+      set s.entries -= 1;
+      set s.bytes -= ticket.payload_bytes;
       drop! ticket;
       ^ Ok(void)
     });
   }
 
   pub fnc begin_shutdown() -> void {
-    handle_state(critical-write |mut s| -> { s.running = false; });
+    handle_state(critical-write |mut s| -> { set s.running <- false; });
   }
 
   // Destroy requires empty queues AND zero claims (drain-required-before-destroy).

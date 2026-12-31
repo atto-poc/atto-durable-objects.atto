@@ -31,14 +31,14 @@ define pub const MAX_ACTIVE: int = 256;
 // --- directory messages -------------------------------------------------------------
 
 define pub class Route implements actors.UnaryRequest<Result<counter.CounterReply, counter.CounterFailure>> as
-  const ids.DurableObjectId target;
-  const counter.CounterRequest request;
+  val ids.DurableObjectId target;
+  val counter.CounterRequest request;
 end
 
 define pub class SetAlarm implements actors.UnaryRequest<Result<AlarmId, storage.StorageError>> as
-  const ids.DurableObjectId target;
-  const Instant deadline;
-  const ids.OperationId idempotency_key;
+  val ids.DurableObjectId target;
+  val Instant deadline;
+  val ids.OperationId idempotency_key;
 end
 
 define pub newtype AlarmId(string);
@@ -79,9 +79,9 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
     val startup = self.take_init();
     val db = await sqlite.SerialService.open(startup.database_path, wal = true, synchronous = #full);
     self.handle_state(critical-write |mut s| -> {
-      s.db = take! db;
-      s.tenant = startup.tenant;
-      s.queues = new lock_queue.TenantLockQueues(startup.tenant, startup.generation);
+      set s.db <- take! db;
+      set s.tenant <- startup.tenant;
+      set s.queues <- new lock_queue.TenantLockQueues(startup.tenant, startup.generation);
     });
     await self.spawn_actor(AlarmPump(), restart: #permanent);
     await self.spawn_actor(IdleReaper(), restart: #transient);
@@ -136,7 +136,7 @@ define pub supervisor DurableDirectory receives Route | SetAlarm | PassivateIdle
       None -> {
         val (db, epoch_value, count) = self.handle_state(critical-write |mut s| -> {
           val e = s.next_epoch;
-          s.next_epoch += 1;
+          set s.next_epoch += 1;
           ^ (s.db.clone_ref(), e, s.active.length)
         });
         unless count lt MAX_ACTIVE {
@@ -303,8 +303,8 @@ define pub class DurableStub as
   pub final ids.DurableObjectId id;
 
   constructor(ActorRef<DurableDirectory> directory, ids.DurableObjectId id) {
-    self.directory = directory;
-    self.id = id;
+    set self.directory <- directory;
+    set self.id <- id;
   }
 
   pub susp fnc send(counter.CounterCommand command, ids.OperationId idempotency_key)
