@@ -24,10 +24,9 @@ end
 
 define pub class EpochRegression extends Error as
   pub final ids.Epoch presented;
-  constructor(ids.Epoch presented) {
-    super("epoch must move forward");
-    set self.presented <- presented;
-  }
+  // An Error subclass is nominal: fields and `new`, no base constructor call
+  // (language/return-first-and-begin-callables-v1.md).
+  constructor(ids.Epoch presented) { set self.presented <- presented; }
 end
 
 // The signature says which failure may escape; callers must handle it or
@@ -62,7 +61,7 @@ define pub persistent actor AlarmIndexActor implements storage.ActorPersistence<
     // Keep an independent deep copy of what was saved; the live index stays
     // ours and keeps changing after the save.
     val detached = copy!! snapshot.state;
-    self.handle_state(critical-write |mut s| -> { s.last_saved = Some(detached); });
+    self.handle_state(critical-write |mut s| -> { set s.last_saved <- Some(detached); });
     ^ Ok(snapshot.at);
   }
 end
