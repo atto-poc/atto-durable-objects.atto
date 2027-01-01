@@ -66,7 +66,7 @@ fnc replay_matches_incremental() -> int {
     set live <- counter.replay(live, decided).unwrap();
     events.extend(decided);
     // Snapshot at k, suffix k+1..n, must equal full replay at n.
-    val k = events.length / 2;
+    val k = Integer.div_trunc(events.length, 2);   // an index, so whole-number division
     val from_snapshot = counter.replay(counter.replay(0, events.slice(0, k)).unwrap(), events.slice(k, events.length)).unwrap();
     assert.equal(from_snapshot, live);
     assert.equal(counter.replay(0, events).unwrap(), live);
