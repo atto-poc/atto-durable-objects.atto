@@ -89,7 +89,9 @@ pub fnc replay(int snapshot, List<CounterEvent> suffix) -> Result<int, Rejection
 
 // Outbox intents are decided alongside events, never produced by the reducer.
 fnc milestones(int before, int after) -> List<storage.OutboxIntent> {
-  ^ if after / MILESTONE_EVERY gt before / MILESTONE_EVERY
+  // Whole milestones crossed: `/` on two ints gives a double, which would make
+  // every increment look like a crossing (decisions/2026-12-31-int-division.md).
+  ^ if Integer.div_trunc(after, MILESTONE_EVERY) gt Integer.div_trunc(before, MILESTONE_EVERY)
     then [storage.OutboxIntent(topic: "counter.milestone", payload: Bytes.from_i64_be(after))]
     else [] fi;
 }
