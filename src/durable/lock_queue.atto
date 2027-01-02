@@ -172,7 +172,7 @@ define pub state container TenantLockQueues implements TenantQueueProtocol as
 
   // Only the exact FIFO head may claim; an actor may hold at most one claim
   // across ALL locks (actor-nonreentrant-across-locks).
-  pub fnc claim(Ticket<Waiting> ticket) -> Result<Ticket<Claimed>, (Ticket<Waiting>, QueueError)> {
+  pub fnc claim(take! Ticket<Waiting> ticket) -> Result<Ticket<Claimed>, (Ticket<Waiting>, QueueError)> {
     ^ handle_state(critical-write |mut s| -> {
       guard s.running { return Err((take! ticket, QueueError.NotRunning)); }
       guard ticket.generation eq s.generation { return Err((take! ticket, QueueError.ForeignOrStale)); }
